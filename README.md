@@ -1,6 +1,6 @@
 # Arduino
 Arduino Control
-
+```
 React (WASD 입력)
     │ WebSocket
     ▼
@@ -20,3 +20,4 @@ Spring 백엔드
          │ I2C
          ├── PCA9685 (0x40) → 왼쪽 다리 9개 서보
          └── PCA9685 (0x41) → 오른쪽 다리 9개 서보
+```
