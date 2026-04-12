@@ -21,3 +21,23 @@ Spring 백엔드
          ├── PCA9685 (0x40) → 왼쪽 다리 9개 서보
          └── PCA9685 (0x41) → 오른쪽 다리 9개 서보
 ```
+```
+앞
+   1         2
+  (L)       (R)
+   3         4
+  (L)       (R)
+   5         6
+  (L)       (R)
+        뒤
+
+PCA9685 0x40 (왼쪽: 1,3,5번 다리)
+CH  0: 다리1 Coxa   CH  1: 다리1 Femur   CH  2: 다리1 Tibia
+CH  3: 다리3 Coxa   CH  4: 다리3 Femur   CH  5: 다리3 Tibia
+CH  6: 다리5 Coxa   CH  7: 다리5 Femur   CH  8: 다리5 Tibia
+
+PCA9685 0x41 (오른쪽: 2,4,6번 다리)
+CH  0: 다리2 Coxa   CH  1: 다리2 Femur   CH  2: 다리2 Tibia
+CH  3: 다리4 Coxa   CH  4: 다리4 Femur   CH  5: 다리4 Tibia
+CH  6: 다리6 Coxa   CH  7: 다리6 Femur   CH  8: 다리6 Tibia
+```
