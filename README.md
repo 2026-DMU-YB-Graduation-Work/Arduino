@@ -41,3 +41,5 @@ CH  0: 다리2 Coxa   CH  1: 다리2 Femur   CH  2: 다리2 Tibia
 CH  3: 다리4 Coxa   CH  4: 다리4 Femur   CH  5: 다리4 Tibia
 CH  6: 다리6 Coxa   CH  7: 다리6 Femur   CH  8: 다리6 Tibia
 ```
+ARES.ino는 걷기 테스트용 아두이노 코드
+최종은 main.ino를 넣을거임
