@@ -4,7 +4,10 @@
 // PCA9685 0x40: 왼쪽 다리 (1,3,5번)
 // PCA9685 0x41: 오른쪽 다리 (2,4,6번)
 
-#include <Wire.h>
+#include "DHT.h"
+#include "I2Cdev.h"
+#include "MPU6050.h"
+#include "Wire.h"
 #include <Adafruit_PWMServoDriver.h>
 #include <ArduinoJson.h>
 #include <math.h>
@@ -21,6 +24,24 @@ Adafruit_PWMServoDriver pca_right = Adafruit_PWMServoDriver(0x41);
 #define SERIAL_TIMEOUT_MS 1000
 #define MAX_FRAME_LEN 256
 #define HANDSHAKE_TIMEOUT_MS 5000
+#define SENSOR_INTERVAL_MS 2000
+
+// ── 센서 핀 설정 ──
+#define DHTPIN 8
+#define DHTTYPE DHT11
+#define TRIG 2
+#define ECHO 3
+#define GAS A0
+#define INTERRUPT_PIN 4
+
+#define HC_SR04_TRIG_PIN TRIG
+#define HC_SR04_ECHO_PIN ECHO
+#define DHT11_PIN DHTPIN
+#define MQ2_PIN GAS
+#define MPU6050_ADDR 0x68
+
+DHT dht(DHTPIN, DHTTYPE);
+MPU6050 accelgyro;
 
 const float COXA_MIN = -60.0;
 const float COXA_MAX = 60.0;
@@ -31,6 +52,7 @@ const float TIBIA_MAX = 0.0;
 
 String inputBuffer = "";
 unsigned long lastCommandAt = 0;
+unsigned long lastSensorAt = 0;
 bool failSafeActive = false;
 bool handshakeComplete = false;
 
@@ -38,6 +60,12 @@ bool handshakeComplete = false;
 // [다리1~3][coxa, femur, tibia]
 float left_offset[3][3]  = {{0,0,0},{0,0,0},{0,0,0}};
 float right_offset[3][3] = {{0,0,0},{0,0,0},{0,0,0}};
+
+// ── 관절 방향 보정값 ──
+//  1: 명령 각도와 같은 방향, -1: 명령 각도와 반대 방향
+// 실제 조립 후 한 관절이 반대로 움직이면 해당 값만 1/-1로 바꾸면 됩니다.
+int left_direction[3][3]  = {{ 1,  1,  1}, { 1,  1,  1}, { 1,  1,  1}};
+int right_direction[3][3] = {{-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}};
 
 // ── 논리 각도 → PWM 변환 ──
 int angleToPwm(float angle, float minAngle, float maxAngle) {
@@ -55,6 +83,83 @@ bool isValidJointAngle(float angle, float minAngle, float maxAngle) {
     return !isnan(angle) && angle >= minAngle && angle <= maxAngle;
 }
 
+float applyServoAdjust(float angle, float offset, int direction, float minAngle, float maxAngle) {
+    float midAngle = (minAngle + maxAngle) * 0.5;
+    return midAngle + (angle - midAngle) * direction + offset;
+}
+
+void setAdjustedServo(Adafruit_PWMServoDriver& pca, int channel, float angle,
+                      float offset, int direction, float minAngle, float maxAngle) {
+    setServo(pca, channel, applyServoAdjust(angle, offset, direction, minAngle, maxAngle),
+             minAngle, maxAngle);
+}
+
+long readDistanceMm() {
+    digitalWrite(HC_SR04_TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(HC_SR04_TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(HC_SR04_TRIG_PIN, LOW);
+
+    long duration = pulseIn(HC_SR04_ECHO_PIN, HIGH, 30000UL);
+    if (duration == 0) {
+        return -1;
+    }
+    return ((float)(340 * duration) / 1000) / 2;
+}
+
+void printJsonFloatOrNull(float value, int digits) {
+    if (isnan(value)) {
+        Serial.print("null");
+    } else {
+        Serial.print(value, digits);
+    }
+}
+
+void sendSensorFrame() {
+    int16_t ax, ay, az;
+    int16_t gx, gy, gz;
+    float humidity = dht.readHumidity();
+    float airTemp = dht.readTemperature();
+    long distanceMm = readDistanceMm();
+    int gasRaw = analogRead(MQ2_PIN);
+    bool dhtOk = !isnan(humidity) && !isnan(airTemp);
+    bool mpuOk = accelgyro.testConnection();
+
+    if (mpuOk) {
+        accelgyro.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
+    }
+
+    Serial.print("SENSOR:{\"millis\":");
+    Serial.print(millis());
+    Serial.print(",\"gyro\":{\"gyroX\":");
+    printJsonFloatOrNull(mpuOk ? gx : NAN, 0);
+    Serial.print(",\"gyroY\":");
+    printJsonFloatOrNull(mpuOk ? gy : NAN, 0);
+    Serial.print(",\"gyroZ\":");
+    printJsonFloatOrNull(mpuOk ? gz : NAN, 0);
+    Serial.print(",\"accelX\":");
+    printJsonFloatOrNull(mpuOk ? ax : NAN, 0);
+    Serial.print(",\"accelY\":");
+    printJsonFloatOrNull(mpuOk ? ay : NAN, 0);
+    Serial.print(",\"accelZ\":");
+    printJsonFloatOrNull(mpuOk ? az : NAN, 0);
+    Serial.print("},\"distance\":{\"front\":");
+    if (distanceMm < 0) {
+        Serial.print("null");
+    } else {
+        Serial.print(distanceMm);
+    }
+    Serial.print(",\"unit\":\"mm\"");
+    Serial.print("},\"gas\":{\"raw\":");
+    Serial.print(gasRaw);
+    Serial.print("},\"dht11\":{\"temperature\":");
+    printJsonFloatOrNull(dhtOk ? airTemp : NAN, 1);
+    Serial.print(",\"humidity\":");
+    printJsonFloatOrNull(dhtOk ? humidity : NAN, 1);
+    Serial.println("}}");
+}
+
 // ── 18개 서보 일괄 설정 ──
 // angles_left[3][3]: 왼쪽 다리 [다리번호][coxa,femur,tibia]
 // angles_right[3][3]: 오른쪽 다리
@@ -62,13 +167,19 @@ void setAllServos(float left[3][3], float right[3][3]) {
     for (int leg = 0; leg < 3; leg++) {
         int ch_base = leg * 3;
         // 왼쪽 (0x40)
-        setServo(pca_left,  ch_base + 0, left[leg][0]  + left_offset[leg][0], COXA_MIN, COXA_MAX);
-        setServo(pca_left,  ch_base + 1, left[leg][1]  + left_offset[leg][1], FEMUR_MIN, FEMUR_MAX);
-        setServo(pca_left,  ch_base + 2, left[leg][2]  + left_offset[leg][2], TIBIA_MIN, TIBIA_MAX);
+        setAdjustedServo(pca_left, ch_base + 0, left[leg][0],
+                         left_offset[leg][0], left_direction[leg][0], COXA_MIN, COXA_MAX);
+        setAdjustedServo(pca_left, ch_base + 1, left[leg][1],
+                         left_offset[leg][1], left_direction[leg][1], FEMUR_MIN, FEMUR_MAX);
+        setAdjustedServo(pca_left, ch_base + 2, left[leg][2],
+                         left_offset[leg][2], left_direction[leg][2], TIBIA_MIN, TIBIA_MAX);
         // 오른쪽 (0x41)
-        setServo(pca_right, ch_base + 0, right[leg][0] + right_offset[leg][0], COXA_MIN, COXA_MAX);
-        setServo(pca_right, ch_base + 1, right[leg][1] + right_offset[leg][1], FEMUR_MIN, FEMUR_MAX);
-        setServo(pca_right, ch_base + 2, right[leg][2] + right_offset[leg][2], TIBIA_MIN, TIBIA_MAX);
+        setAdjustedServo(pca_right, ch_base + 0, right[leg][0],
+                         right_offset[leg][0], right_direction[leg][0], COXA_MIN, COXA_MAX);
+        setAdjustedServo(pca_right, ch_base + 1, right[leg][1],
+                         right_offset[leg][1], right_direction[leg][1], FEMUR_MIN, FEMUR_MAX);
+        setAdjustedServo(pca_right, ch_base + 2, right[leg][2],
+                         right_offset[leg][2], right_direction[leg][2], TIBIA_MIN, TIBIA_MAX);
     }
 }
 
@@ -152,6 +263,17 @@ void processLine(const String& line) {
 void setup() {
     Serial.begin(115200);
     Wire.begin();
+    dht.begin();
+    accelgyro.initialize();
+
+    pinMode(HC_SR04_TRIG_PIN, OUTPUT);
+    pinMode(HC_SR04_ECHO_PIN, INPUT);
+    pinMode(MQ2_PIN, INPUT);
+    pinMode(INTERRUPT_PIN, INPUT);
+
+    if (!accelgyro.testConnection()) {
+        Serial.println("MPU6050 connection failed");
+    }
 
     // PCA9685 초기화
     pca_left.begin();
@@ -194,5 +316,10 @@ void loop() {
         standDefault();
         failSafeActive = true;
         Serial.println("Serial timeout: standDefault");
+    }
+
+    if (handshakeComplete && millis() - lastSensorAt >= SENSOR_INTERVAL_MS) {
+        lastSensorAt = millis();
+        sendSensorFrame();
     }
 }
