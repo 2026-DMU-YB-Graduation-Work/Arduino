@@ -28,8 +28,9 @@ constexpr uint16_t SLOW_STEP_DELAY_MS = 80;
 constexpr uint8_t SLOW_LERP_STEPS = 30;
 constexpr uint16_t ENABLE_SERVO_DELAY_MS = 150;
 // The trajectory is identical to Webots, but slowed down for a supported
-// physical test. 36 frames complete the startup phase plus one steady cycle.
-constexpr uint16_t SIM_GAIT_FRAME_DELAY_MS = 120;
+// physical test. Generated frames complete startup plus one steady cycle.
+constexpr uint16_t SIM_GAIT_FRAME_DELAY_MS = 80;
+constexpr uint32_t I2C_WIRE_TIMEOUT_US = 5000UL;
 constexpr float TRIM_STEP_DEG = 1.0f;
 constexpr float MAX_ABS_TRIM_DEG = 30.0f;
 
@@ -101,6 +102,7 @@ bool standReady = false;
 bool calibrationMode = false;
 bool tibiaNeutralMode = false;
 bool motionCancelled = false;
+bool i2cBusTimedOut = false;
 uint8_t calibrationIndex = 0;
 uint8_t simulationGaitFrame = 0;
 
@@ -112,8 +114,33 @@ uint8_t channelFor(uint8_t slot, uint8_t joint) {
   return slot * JOINT_COUNT + joint;
 }
 
+bool latchWireTimeout() {
+  if (!Wire.getWireTimeoutFlag()) return false;
+  Wire.clearWireTimeoutFlag();
+  if (!i2cBusTimedOut) {
+    Serial.println(F(
+        "I2C TIMEOUT LATCHED: motion/re-arm locked until Mega reset; "
+        "best-effort servo OFF remains available."));
+  }
+  // MPU/PCA devices share one bus in the final robot. Once the controller has
+  // timed out it cannot prove either PCA is healthy, even if TWI reset lets a
+  // later transaction return. Never re-arm automatically in this boot.
+  i2cBusTimedOut = true;
+  boardReady[LEFT] = false;
+  boardReady[RIGHT] = false;
+  hardwareReady = false;
+  outputsEnabled = false;
+  standReady = false;
+  calibrationMode = false;
+  tibiaNeutralMode = false;
+  motionCancelled = true;
+  return true;
+}
+
 void markBoardFault(uint8_t board) {
-  if (boardReady[board]) {
+  const bool wasReady = boardReady[board];
+  const bool timedOut = latchWireTimeout();
+  if (wasReady && !timedOut) {
     Serial.print(F("I2C ERROR: PCA9685 "));
     Serial.print(board == LEFT ? F("0x40") : F("0x41"));
     Serial.println(F(" communication failed. Motion locked until reset."));
@@ -177,6 +204,10 @@ bool commandToPwm(float command, uint8_t board, uint8_t slot,
 }
 
 bool applyServo(uint8_t board, uint8_t slot, uint8_t joint) {
+  if (i2cBusTimedOut) {
+    Serial.println(F("ERROR: I2C timeout is latched; reset Mega before motion."));
+    return false;
+  }
   if (!boardReady[board]) {
     Serial.println(F("ERROR: target PCA9685 board is not connected."));
     return false;
@@ -186,7 +217,9 @@ bool applyServo(uint8_t board, uint8_t slot, uint8_t joint) {
     Serial.println(F("ERROR: unsafe command/calibration; servo not moved."));
     return false;
   }
-  if (driverFor(board).setPWM(channelFor(slot, joint), 0, pwm) != 0) {
+  const uint8_t result = driverFor(board).setPWM(
+      channelFor(slot, joint), 0, pwm);
+  if (result != 0 || Wire.getWireTimeoutFlag()) {
     markBoardFault(board);
     return false;
   }
@@ -195,7 +228,11 @@ bool applyServo(uint8_t board, uint8_t slot, uint8_t joint) {
 
 void disableServo(uint8_t board, uint8_t slot, uint8_t joint) {
   // 통신 실패로 잠긴 보드에도 OFF를 재시도한다. 순간 오류였다면 토크를 끌 수 있다.
-  if (driverFor(board).setPWM(channelFor(slot, joint), 0, 0) != 0) {
+  // Wire's hard timeout keeps this best-effort path bounded even if SDA/SCL is
+  // stuck. Do not reject it merely because the fault latch is already set.
+  const uint8_t result = driverFor(board).setPWM(
+      channelFor(slot, joint), 0, 0);
+  if (result != 0 || Wire.getWireTimeoutFlag()) {
     markBoardFault(board);
   }
 }
@@ -362,7 +399,8 @@ bool slowMechanicalNeutral() {
   return true;
 }
 
-bool loadSimulationFrame(
+bool loadSimulationFrameFromTable(
+    const int16_t gaitCommands[][18],
     uint8_t frameIndex,
     float target[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT]) {
   if (frameIndex >= SIM_GAIT_FRAME_COUNT) return false;
@@ -372,7 +410,7 @@ bool loadSimulationFrame(
     for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint) {
       const uint8_t column = legIndex * JOINT_COUNT + joint;
       const int16_t tenths = static_cast<int16_t>(
-          pgm_read_word(&SIM_GAIT_COMMANDS[frameIndex][column]));
+          pgm_read_word(&gaitCommands[frameIndex][column]));
       const float command = tenths * 0.1f;
       uint16_t unusedPwm;
       if (!commandToPwm(command, leg.board, leg.slot, joint, unusedPwm)) {
@@ -399,14 +437,15 @@ bool loadSimulationFrame(
   return true;
 }
 
-bool applySimulationFrame(uint8_t frameIndex) {
+bool applySimulationFrameFromTable(
+    const int16_t gaitCommands[][18], uint8_t frameIndex) {
   if (!outputsEnabled || !standReady || calibrationMode || tibiaNeutralMode) {
     Serial.println(F("ERROR: press K for gait-ready stand before simulation gait testing."));
     return false;
   }
 
   float target[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT];
-  if (!loadSimulationFrame(frameIndex, target)) return false;
+  if (!loadSimulationFrameFromTable(gaitCommands, frameIndex, target)) return false;
   memcpy(currentCommand, target, sizeof(currentCommand));
 
   motionCancelled = false;
@@ -421,6 +460,12 @@ bool applySimulationFrame(uint8_t frameIndex) {
     }
   }
   return waitWithEmergencyCheck(SIM_GAIT_FRAME_DELAY_MS);
+}
+
+bool applySimulationFrame(uint8_t frameIndex) {
+  // ARES front is the camera-mounted side, which is planner direction -1.0.
+  return applySimulationFrameFromTable(
+      SIM_GAIT_CAMERA_FORWARD_COMMANDS, frameIndex);
 }
 
 bool executeNextSimulationFrame() {
@@ -464,16 +509,17 @@ bool runLeftRearLiftTest() {
 
 void runOneSimulationCycle() {
   if (!slowStand()) return;
-  Serial.println(F("Starting one Webots-matched low-speed tripod cycle."));
+  Serial.println(F("Starting one camera-forward low-speed tripod cycle."));
   for (uint8_t frame = 0; frame < SIM_GAIT_ONE_CYCLE_END; ++frame) {
-    if (!applySimulationFrame(frame)) return;
+    if (!applySimulationFrameFromTable(
+            SIM_GAIT_CAMERA_FORWARD_COMMANDS, frame)) return;
   }
   slowStand();
 }
 
 void runContinuousSimulationGait() {
   if (!slowStand()) return;
-  Serial.println(F("Continuous Webots-matched gait. Press X to hold or O for torque off."));
+  Serial.println(F("Continuous camera-forward Webots-matched gait. Press X to hold or O for torque off."));
   while (!motionCancelled) {
     if (!executeNextSimulationFrame()) return;
   }
@@ -498,14 +544,15 @@ void restoreFactoryTrims() {
   Serial.println(F("Factory trim values restored in RAM. Press V to save."));
 }
 
-bool simulationGaitFitsCalibration(bool reportError) {
+bool simulationGaitTableFitsCalibration(
+    const int16_t gaitCommands[][18], bool reportError) {
   for (uint8_t frame = 0; frame < SIM_GAIT_FRAME_COUNT; ++frame) {
     for (uint8_t legIndex = 0; legIndex < 6; ++legIndex) {
       const LegAddress leg = SIMULATION_LEGS[legIndex];
       for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint) {
         const uint8_t column = legIndex * JOINT_COUNT + joint;
         const float command = static_cast<int16_t>(
-            pgm_read_word(&SIM_GAIT_COMMANDS[frame][column])) * 0.1f;
+            pgm_read_word(&gaitCommands[frame][column])) * 0.1f;
         uint16_t unusedPwm;
         if (!commandToPwm(command, leg.board, leg.slot, joint, unusedPwm)) {
           if (reportError) {
@@ -530,6 +577,12 @@ bool simulationGaitFitsCalibration(bool reportError) {
     }
   }
   return true;
+}
+
+bool simulationGaitFitsCalibration(bool reportError) {
+  return simulationGaitTableFitsCalibration(SIM_GAIT_COMMANDS, reportError)
+      && simulationGaitTableFitsCalibration(
+          SIM_GAIT_CAMERA_FORWARD_COMMANDS, reportError);
 }
 
 bool loadCalibration() {
@@ -778,7 +831,7 @@ void printHelp() {
   Serial.println(F("K : calibrated gait-ready stand / reset gait frames"));
   Serial.println(F("N : execute the next Webots gait frame"));
   Serial.println(F("L : supported LR-only 30 mm lift test"));
-  Serial.println(F("W : stand + one Webots-matched low-speed cycle + stand"));
+  Serial.println(F("W : stand + one camera-forward low-speed cycle + stand"));
   Serial.println(F("G : continuous Webots-matched low-speed gait"));
   Serial.println(F("X : cancel current interpolation and hold pose"));
   Serial.println(F("O : immediately disable all servo torque"));
@@ -797,11 +850,15 @@ void printHelp() {
 void setup() {
   Serial.begin(115200);
   Wire.begin();
+  Wire.setWireTimeout(I2C_WIRE_TIMEOUT_US, true);
   boardReady[LEFT] = pcaLeft.begin();
   boardReady[RIGHT] = pcaRight.begin();
-  if (boardReady[LEFT]) pcaLeft.setPWMFreq(SERVO_FREQ);
-  if (boardReady[RIGHT]) pcaRight.setPWMFreq(SERVO_FREQ);
-  hardwareReady = boardReady[LEFT] && boardReady[RIGHT];
+  if (!latchWireTimeout()) {
+    if (boardReady[LEFT]) pcaLeft.setPWMFreq(SERVO_FREQ);
+    if (boardReady[RIGHT]) pcaRight.setPWMFreq(SERVO_FREQ);
+    latchWireTimeout();
+  }
+  hardwareReady = !i2cBusTimedOut && boardReady[LEFT] && boardReady[RIGHT];
 
   fillStandCommands(currentCommand);
   disableAllServos();

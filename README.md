@@ -73,6 +73,61 @@ direction  = LEFT {+1,+1,+1}, RIGHT {+1,+1,+1}
 `main.ino`는 수락한 프레임에 `ACK:FRAME:<seq>`, 거부한 프레임에
 `NACK:FRAME:<seq>:<reason>`을 반환한다.
 
+## MPU6050 자세 추정과 시리얼 우선순위
+
+`main.ino`는 MPU6050의 가속도·자이로 14바이트를 `micros()` 기준 100 Hz로 읽는다.
+실제 INT 배선이 확정되지 않았고 Mega의 4번 핀은 외부 인터럽트 핀이 아니므로 MPU
+인터럽트는 사용하지 않는다. 지연된 주기를 몰아서 실행하지 않고 누락 횟수로 기록해
+보행 명령 처리 시간을 침범하지 않는다.
+
+부팅 후 로봇이 움직이지 않는 상태의 연속 200개 샘플로 자이로 bias를 계산한다. 중간에
+움직임이 검출되면 보정 샘플을 처음부터 다시 모은다. Roll/Pitch는 자이로 적분과 중력
+가속도를 complementary filter로 결합하며, MPU6050만으로 기준을 잡을 수 없는 yaw는
+자세 보정에 사용하지 않는다.
+
+최신 자세는 25 Hz의 짧은 단일 행으로 Raspberry Pi에 전달된다.
+
+```text
+IMU:{"seq":42,"millis":1234,"roll":1.25,"pitch":-2.5,"valid":true,"calibrated":true,"sampleAgeMs":3,"consecutiveFailures":0}
+```
+
+IMU 송신은 오래된 값이 쌓이는 큐가 아니라 최신값 한 개만 유지한다. 이미 한 행을 보내기
+시작했다면 행이 섞이지 않게 끝까지 전송하지만, 다음 행 경계에서는 관절 프레임
+`ACK/NACK`를 IMU와 `SENSOR`보다 먼저 전송한다. Raspberry Pi는 개행 전까지 부분 수신
+바이트를 보관하므로 USB read timeout이 행 중간에 발생해도 ACK를 두 행으로 오인하지 않는다.
+Pi의 5초 수신 watchdog은 임의 바이트가 아니라 형식이 유효한 완성 `ACK/IMU/SENSOR`
+레코드만 생존 신호로 인정한다. 따라서 깨진 바이트가 연속 유입되어도 재연결이 무기한
+미뤄지지 않는다.
+
+기존 `SENSOR:`는 약 2초 주기를 유지하며 마지막 IMU와 다음 진단 객체를 포함한다.
+
+```json
+{
+  "posture": {
+    "roll": 1.25,
+    "pitch": -2.5,
+    "state": "ACTIVE",
+    "sampleAgeMs": 3,
+    "sequence": 42,
+    "sampleRateHz": 100.0,
+    "consecutiveFailures": 0
+  }
+}
+```
+
+`state`는 `ACTIVE`, `CALIBRATING`, `STALE`, `FAULT` 중 하나다. DHT11의 실제 읽기는
+약 20 ms 동안 CPU를 점유하므로 MPU와 분리했다. 수락한 관절 frame의 ACK를 UART에
+넘긴 뒤 최대 100 ms인 일회성 안전창 또는 통신 timeout HOLD의 250 ms quiet 구간에서만
+2초 주기로 갱신하며, 그 외에는 마지막 DHT 값을 `SENSOR`에 사용한다. 새 RX 바이트가
+도착하면 이전 ACK 안전창은 즉시 폐기한다.
+
+AVR Wire에는 5 ms 하드 timeout과 TWI reset을 적용한다. MPU와 PCA9685가 같은 I2C
+버스를 사용하므로 Wire timeout이 한 번이라도 발생하면 오류를 latch하고 새 관절 프레임을
+`NACK:FRAME:<seq>:I2C_TIMEOUT`으로 거부한다. 이후 정상 MPU 읽기만으로 자동 재가동하지
+않으며 `HELLO`도 `NACK:HELLO:I2C_TIMEOUT`으로 거부한다. 배선과 전원을 점검한 뒤 Mega를
+재시작해야 다시 ARM할 수 있다. 일반 MPU short-read는 자세 데이터만 무효화하고 3회 연속
+실패 시 `FAULT`로 전환하며, I2C 호출 자체는 timeout 안에 반환한다.
+
 전원 직후 `main.ino`는 모든 PCA9685 출력을 끈 상태로 유지한다. `HELLO`는 명시적
 ARM 경계이며, 받침대 위에서 두 보드와 calibration이 유효할 때만 좌우 다리를 번갈아
 한 관절씩 중립 기립 PWM으로 활성화한 뒤 `ACK:HELLO`를 반환한다. 18개 채널을 동시에
@@ -80,9 +135,51 @@ ARM 경계이며, 받침대 위에서 두 보드와 calibration이 유효할 때
 반드시 받침대 위에서 수행한다. ARM 실패는 `NACK:HELLO:ARM_FAILED`, ARM 전 frame은
 `NACK:FRAME:<seq>:NOT_ARMED`로 거부한다.
 
-직렬 frame이 1초 동안 오지 않으면 마지막 검증 PWM을 유지하고
-`STATUS:SERIAL_TIMEOUT:HOLD`를 반환한다. HOLD는 torque-off가 아니므로 실제 비상
-상황에서는 전원 차단 또는 시험 스케치의 `O`를 사용해야 한다.
+최종 스케치는 마지막으로 18축 모두 적용에 성공한 논리 명령과 그 적용 시각만 cache한다.
+다음 frame의 관절별 허용 변화량은 Mega의 wrap-safe `millis()`로 계산한다.
+
+```text
+allowedDelta = min(19.2°, 240°/s × elapsedMs / 1000)
+```
+
+어느 한 관절이라도 허용 변화량을 초과하면 PWM을 쓰기 전에 18축을 전부 미적용하고
+`NACK:FRAME:<seq>:SLEW_LIMIT`을 반환한다. 정확한 경계의 JSON/float 연산 오차에만
+`0.00001°`를 허용한다. 이는 Pi가 직렬화하는 `0.1°` 단위보다 충분히 작아 frame마다
+추가 motion credit으로 사용할 수 없다. 예를 들어 성공 적용 5 ms 뒤에는 최대 `1.2°`,
+80 ms 뒤에는 최대 `19.2°`다. 별도의 `19.2°` 상한 때문에 장시간 idle도 한 frame의 큰
+점프를 허용하지 않는다.
+
+이 검사는 MCU 자체의 시간 기반 목표 변화율 gate이며 위치 feedback을 사용하는 실제 속도
+제어나 관절 보간은 아니다. PCA9685 쓰기가 일부라도 실패하면 cache, 적용 시각과 motion
+watchdog은 갱신하지 않는다.
+
+직렬 frame이 1초 동안 오지 않으면 마지막 검증 PWM을 유지한다. 마지막 성공 frame이
+18축 논리 중립 기립이면 정상 STOP idle로 보고 `STATUS:SERIAL_TIMEOUT:IDLE_HOLD`를
+반환하며, 다음 제한 이내 frame 또는 `HELLO`로 재개할 수 있다. 비중립 보행 자세이면
+`STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCHED`를 반환하고, 이후 frame과 `HELLO`를 각각
+`SERIAL_TIMEOUT_LATCHED`로 거부한다. 이 latch는 발 접촉이나 지지 상태를 알 수 없는
+firmware가 임의로 기립 자세를 만들지 못하게 한다. 로봇 몸체를 받친 뒤 Mega와 Pi의
+운영 프로세스를 명시적으로 재시작하기 전에는 보행을 재개하지 않는다.
+
+비중립 motion latch는 SRAM에만 두지 않는다. 기존 calibration record는 EEPROM
+`[0, 82)`를 사용하고, motion latch는 Mega의 4096바이트 EEPROM 끝 12바이트
+`[4084, 4096)`에 별도 magic/version/state/checksum으로 저장한다. 두 구조체 크기는
+compile-time assertion으로 고정한다. factory-erased `0xFF` 또는 현장 해제 명령이 쓴
+전체 `0x00`만 clear로 취급하며, 기록 중 전원 손실로 생긴 부분 record나 checksum 손상은
+fail-closed latch다. timeout 전이당 한 번만 `EEPROM.put`하므로 보행 frame이나 loop마다
+EEPROM을 쓰지 않는다.
+
+현장 해제는 몸체를 받치고 Pi 운영 프로세스를 중지한 상태에서 Mega 시리얼에
+`CLEAR_MOTION_TIMEOUT_LATCH`를 직접 입력한다. 출력이 OFF이고 handshake 전일 때만 EEPROM
+clear를 허용하며 `ACK:CLEAR_MOTION_TIMEOUT_LATCH:RESET_REQUIRED` 뒤에도 SRAM latch는
+유지된다. 그 ACK를 확인한 뒤 Mega를 재부팅해야 clear가 적용된다. 일반 Pi/systemd 재시작,
+USB DTR reset, `HELLO`, `PING`은 persistent latch를 지우지 않는다.
+
+두 timeout 경로 모두 자동 기립 또는 torque-off를 수행하지 않는다. HOLD는 torque-off가
+아니며 장시간 유지 시 stall 전류와 발열을 실측해야 한다. 실제 비상 상황에서는 검증된
+전원 차단 수단을 사용한다. PCA9685 `OE` 배선과 외부 지지 신호가 확정되기 전에는 시간
+기반 자동 torque-off를 사용하지 않는다. `PING`은 진단 응답만 반환하며 motion watchdog,
+cache 또는 timeout latch를 변경하지 않는다.
 
 ## 안전 시험 및 캘리브레이션
 
@@ -90,7 +187,10 @@ ARM 경계이며, 받침대 위에서 두 보드와 calibration이 유효할 때
 전원 직후에는 모든 서보 출력이 꺼져 있으므로 로봇 몸체를 받침대에 올린 뒤 시험한다.
 시작할 때 PCA9685 `0x40`, `0x41`을 모두 확인하며, 하나라도 감지되지 않으면 동작
 명령을 잠근다. 동작 중 I2C 전송 실패가 발생해도 가능한 출력을 모두 해제하고 동작을
-잠근다. 배선을 바로잡은 뒤 Mega를 재시작한다.
+잠근다. 캘리브레이션 스케치에도 Mega Wire의 5 ms 하드 timeout과 TWI reset을
+적용한다. SDA/SCL이 멈춰도 `O`의 best-effort 출력 OFF 시도는 각 I2C 호출의 timeout
+안에 반환하며 시리얼 입력이 영구 정지하지 않는다. Wire timeout은 부팅 동안 latch되어
+후속 `S/K/W/G/C/T` 재ARM을 금지하므로, 배선과 전원을 점검한 뒤 Mega를 재시작한다.
 
 | 명령 | 동작 |
 |---|---|
@@ -104,10 +204,10 @@ ARM 경계이며, 받침대 위에서 두 보드와 calibration이 유효할 때
 | `D` | 코드의 기본 trim 복원. 전체 출력 중에는 거부되며, 저장하려면 `V` 추가 입력 |
 | `S` | 받침대 위에서 18개 서보를 순차 활성화하여 모든 서보축을 기계적 중립 90도(PWM center)로 이동. 보행은 잠금 상태 유지 |
 | `K` | 보정된 기립 자세를 적용하고 단계별 보행 시험을 활성화 |
-| `N` | Webots와 동일한 Tripod 보행 프레임을 한 프레임씩 실행 |
+| `N` | 카메라 방향 전진 Tripod 보행 프레임을 한 프레임씩 실행 |
 | `L` | 받침대 위에서 LR 다리만 30 mm 들어 올렸다가 기립 자세로 복귀 |
-| `W` | 기립 → Webots와 동일한 저속 Tripod 1주기 → 기립 자동 시험 |
-| `G` | Webots와 동일한 Tripod 보행을 저속으로 연속 실행 |
+| `W` | 기립 → 카메라가 달린 쪽으로 저속 Tripod 1주기 → 기립 자동 시험 |
+| `G` | 카메라 방향 전진 Tripod 보행을 저속으로 연속 실행 |
 | `X` | 현재 보간을 중단하고 마지막 자세 유지 |
 | `O` | 모든 서보 토크 즉시 해제 |
 | `H` | 도움말 출력 |
@@ -129,14 +229,18 @@ Tibia 혼을 다시 조립할 때는 먼저 혼을 서보축에서 분리하고 
 중립을 다시 확인한다. 이 모드는 EEPROM trim을 적용하거나 변경하지 않는다.
 
 `ARES/simulation_gait.h`의 0.1도 명령 테이블은
-`RaspberryPi/gait.py`의 `TripodGaitPlanner.next_frame(1.0)`과 `IK.py`가 생성한
-값이다. 따라서 Webots와 실제 로봇은 Antdroid 원본과 같은 110 mm 중립 높이,
-120 mm 발 거리, 40 mm 전체 보폭(원본 step=20), 30 mm 발 들기를 사용한다.
-한 반주기의 전반부에는 swing 발을 중립 XY로 들어 올리면서 지지 삼각대가 바닥을
-밀고, 후반부에는 들린 발을 앞으로 내려놓는다.
-첫 12프레임은 중립 자세에서 보행 궤적으로
-진입하고 이후 24프레임은 각도 단절 없이 반복된다. 실제 장비 시험에서는 안전을 위해
-프레임 간격을 120 ms로 늘렸다.
+`RaspberryPi/gait.py`의 `TripodGaitPlanner.next_frame(1.0/-1.0)`과 `IK.py`가 생성한
+값이다. 카메라 장착면은 기존 플래너 좌표의 뒤쪽이므로 실제 ARES의 전진은 `-1.0`이다.
+`W`, `N`, `G`, Raspberry Pi의 `WALK` 및 Webots `forward`가 모두 같은
+`SIM_GAIT_CAMERA_FORWARD_COMMANDS` 표를 사용하고 반대쪽 `1.0`은 후진이다. 따라서 Webots와 실제
+로봇은 Antdroid 원본과 같은 110 mm 중립 높이,
+120 mm 발 거리와 40 mm 전체 보폭(원본 step=20)을 사용한다. 발 들기 높이는 실물의
+Femur 부하와 본체 흔들림을 줄이기 위해 25 mm로 낮췄다.
+Swing 발은 수평 최소-jer크 이동과 수직 C2 연속 아치를 동시에 따라가므로 꼭대기에서
+멈췄다가 다시 출발하지 않는다. 한 반주기를 18프레임으로 나눠 프레임 간 관절 변화도
+줄였다. 첫 18프레임은 중립 자세에서 보행 궤적으로 진입하고 이후 36프레임은 각도 단절
+없이 반복된다. 실제 장비에서 부드러운 동작을 확인한 프레임 간격 80 ms를 사용하며
+정상 보행 한 주기는 약 2.88초다.
 
 EEPROM에 버전 4로 저장한 trim은 최종 `main/main.ino`도 시작할 때 자동으로 읽는다. 유효한
 저장값이 없으면 코드에 작성된 기본 `trimDeg`를 사용한다.
@@ -154,7 +258,11 @@ arduino-cli compile --fqbn arduino:avr:mega Arduino/ARES
 1. SBEC 전류 한계, 공통 GND, PCA9685 `0x40/0x41`, 비상 전원 차단 수단을 확인한다.
 2. 받침대 위에서 `ARES.ino`의 `T`, `S`, `C`, `K`, `L`, `W` 순서로 중심·trim·간섭을 확인한다.
 3. `main.ino` 부팅 출력 OFF와 `HELLO` ARM의 순차 활성화를 확인한다.
-4. 보행 중 Pi USB를 분리해 1초 이내 `HOLD`와 재연결 전 자세 유지를 확인한다.
+4. 중립 STOP에서 Pi frame을 중단해 1초 이내 `IDLE_HOLD`와 제한 이내 frame 재개를
+   확인한다. 받침대 위 보행 중에는 frame을 중단해 `MOTION_HOLD_LATCHED`, PWM 불변,
+   후속 frame/`HELLO` 거부를 확인한다. USB DTR reset 뒤에도 출력 OFF와 `HELLO` 거부가
+   유지되어야 한다. 몸체를 받치고 Pi를 중지한 뒤 현장 clear 명령과 Mega 재부팅을
+   수행해야만 다시 ARM할 수 있다.
 5. frame ACK와 command-result `APPLIED/FAILED`가 관제 화면까지 도달하는지 확인한다.
 6. 무부하 10분 시험에 brownout, I2C 오류, stall/과열, 기계 간섭이 없어야 바닥 저속
    시험으로 진행한다.

@@ -17,22 +17,41 @@ Adafruit_PWMServoDriver pcaRight(0x41);
 #define SERVO_FREQ 50
 #define SERIAL_TIMEOUT_MS 1000UL
 #define HANDSHAKE_TIMEOUT_MS 5000UL
+#define MAX_FRAME_DELTA_DEG 19.2f
+#define MAX_JOINT_SPEED_DEG_PER_SEC 240.0f
+// Only absorbs float parsing/arithmetic noise at an exact boundary. This is
+// far below gait.py's 0.1 degree serialization step and is not motion credit.
+#define SLEW_FLOAT_EPSILON_DEG 0.00001f
+#define STAND_MATCH_TOLERANCE_DEG 0.11f
 #define SENSOR_INTERVAL_MS 2000UL
 #define ULTRASONIC_TIMEOUT_US 30000UL
 #define ARM_CHANNEL_DELAY_MS 50UL
+#define IMU_SAMPLE_INTERVAL_US 10000UL
+#define IMU_TX_INTERVAL_US 40000UL
+#define IMU_STALE_US 150000UL
+#define IMU_RETRY_INTERVAL_US 1000000UL
+#define I2C_WIRE_TIMEOUT_US 5000UL
+#define I2CDEV_READ_TIMEOUT_MS 5
+#define GYRO_CALIBRATION_SAMPLES 200
+#define DHT_QUIET_WINDOW_MS 250UL
+#define DHT_ACK_WINDOW_MAX_MS 100UL
 #define MAX_FRAME_LEN 255
 #define SENSOR_TX_SIZE 512
+#define IMU_TX_SIZE 192
 #define CONTROL_TX_SIZE 96
+#define CONTROL_TX_DEPTH 4
 
 #define CALIBRATION_MAGIC 0x41524553UL
 #define CALIBRATION_VERSION 4
+#define MOTION_LATCH_MAGIC 0x4D4C5448UL
+#define MOTION_LATCH_VERSION 1
+#define MOTION_LATCH_ACTIVE 1
 
 #define DHTPIN 8
 #define DHTTYPE DHT11
 #define TRIG 2
 #define ECHO 3
 #define GAS A0
-#define INTERRUPT_PIN 4
 
 DHT dht(DHTPIN, DHTTYPE);
 MPU6050 accelgyro;
@@ -92,6 +111,23 @@ struct __attribute__((packed)) StoredCalibration {
     uint32_t checksum;
 };
 
+struct __attribute__((packed)) PersistentMotionLatch {
+    uint32_t magic;
+    uint16_t version;
+    uint8_t state;
+    uint8_t reserved;
+    uint32_t checksum;
+};
+
+static_assert(sizeof(StoredCalibration) == 82,
+              "calibration EEPROM contract changed");
+static_assert(sizeof(PersistentMotionLatch) == 12,
+              "motion latch EEPROM contract changed");
+
+bool motionLatchStorageReady = false;
+bool persistentMotionTimeoutLatched = false;
+bool motionLatchClearPendingReset = false;
+
 uint32_t calibrationChecksum(const StoredCalibration &data) {
     const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&data);
     uint32_t value = 2166136261UL;
@@ -100,6 +136,79 @@ uint32_t calibrationChecksum(const StoredCalibration &data) {
         value *= 16777619UL;
     }
     return value;
+}
+
+uint16_t motionLatchAddress() {
+    return (uint16_t)(EEPROM.length() - sizeof(PersistentMotionLatch));
+}
+
+bool motionLatchRegionSeparated() {
+    return EEPROM.length()
+        >= (int)(sizeof(StoredCalibration) + sizeof(PersistentMotionLatch));
+}
+
+uint32_t motionLatchChecksum(const PersistentMotionLatch &data) {
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&data);
+    uint32_t value = 2166136261UL;
+    for (size_t i = 0; i < offsetof(PersistentMotionLatch, checksum); ++i) {
+        value ^= bytes[i];
+        value *= 16777619UL;
+    }
+    return value;
+}
+
+bool motionLatchRecordIsClear(const PersistentMotionLatch &data) {
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&data);
+    bool allZero = true;
+    bool allErased = true;
+    for (size_t i = 0; i < sizeof(PersistentMotionLatch); ++i) {
+        allZero = allZero && bytes[i] == 0x00;
+        allErased = allErased && bytes[i] == 0xFF;
+    }
+    return allZero || allErased;
+}
+
+bool motionLatchRecordIsValid(const PersistentMotionLatch &data) {
+    return data.magic == MOTION_LATCH_MAGIC
+        && data.version == MOTION_LATCH_VERSION
+        && data.state == MOTION_LATCH_ACTIVE
+        && data.checksum == motionLatchChecksum(data);
+}
+
+bool loadPersistentMotionLatch() {
+    PersistentMotionLatch stored;
+    EEPROM.get(motionLatchAddress(), stored);
+    if (motionLatchRecordIsClear(stored)) return false;
+    // A torn write or checksum corruption is not proof that recovery was
+    // authorized. Any non-clear record therefore fails closed.
+    return motionLatchRecordIsValid(stored) || !motionLatchRecordIsClear(stored);
+}
+
+bool persistMotionTimeoutLatch() {
+    if (persistentMotionTimeoutLatched) return true;
+    if (!motionLatchStorageReady) return false;
+
+    PersistentMotionLatch stored = {};
+    stored.magic = MOTION_LATCH_MAGIC;
+    stored.version = MOTION_LATCH_VERSION;
+    stored.state = MOTION_LATCH_ACTIVE;
+    stored.checksum = motionLatchChecksum(stored);
+    EEPROM.put(motionLatchAddress(), stored);
+
+    PersistentMotionLatch verified;
+    EEPROM.get(motionLatchAddress(), verified);
+    persistentMotionTimeoutLatched = motionLatchRecordIsValid(verified);
+    return persistentMotionTimeoutLatched;
+}
+
+bool clearPersistentMotionLatchForSupportedRecovery() {
+    if (!motionLatchStorageReady) return false;
+    PersistentMotionLatch cleared = {};
+    EEPROM.put(motionLatchAddress(), cleared);
+
+    PersistentMotionLatch verified;
+    EEPROM.get(motionLatchAddress(), verified);
+    return motionLatchRecordIsClear(verified);
 }
 
 bool loadStoredCalibration() {
@@ -130,21 +239,69 @@ bool loadStoredCalibration() {
 char inputBuffer[MAX_FRAME_LEN + 1];
 uint16_t inputLength = 0;
 bool discardInputUntilNewline = false;
-char controlTx[CONTROL_TX_SIZE];
-uint16_t controlTxLength = 0;
+char controlTx[CONTROL_TX_DEPTH][CONTROL_TX_SIZE];
+uint16_t controlTxLength[CONTROL_TX_DEPTH] = {0};
+uint8_t controlTxHead = 0;
+uint8_t controlTxTail = 0;
+uint8_t controlTxCount = 0;
 uint16_t controlTxOffset = 0;
+char frameTx[CONTROL_TX_SIZE];
+uint16_t frameTxLength = 0;
+uint16_t frameTxOffset = 0;
 char sensorTx[SENSOR_TX_SIZE];
 uint16_t sensorTxLength = 0;
 uint16_t sensorTxOffset = 0;
+char imuTx[IMU_TX_SIZE];
+uint16_t imuTxLength = 0;
+uint16_t imuTxOffset = 0;
 
 unsigned long lastCommandAt = 0;
 unsigned long lastSensorAt = 0;
+unsigned long lastDhtAt = 0;
 bool failSafeActive = false;
 bool handshakeComplete = false;
 bool mpuConnected = false;
+bool i2cBusTimedOut = false;
+bool dhtAfterAcceptedFrame = false;
+uint32_t dhtAfterAcceptedFrameAt = 0;
 bool pcaReady[2] = {false, false};
 bool servoHardwareReady = false;
 bool servoOutputsArmed = false;
+float lastAppliedCommand[2][3][3] = {};
+bool lastAppliedCommandValid = false;
+bool lastAppliedWasNeutralStand = false;
+uint32_t lastAppliedAtMs = 0;
+
+struct ImuState {
+    uint32_t sequence;
+    uint32_t lastAttemptAtUs;
+    uint32_t lastSuccessAtUs;
+    uint32_t sampleMillis;
+    uint32_t lastTxAtUs;
+    uint16_t consecutiveFailures;
+    uint16_t missedSamples;
+    uint16_t calibrationCount;
+    float biasSumX;
+    float biasSumY;
+    float biasSumZ;
+    float biasX;
+    float biasY;
+    float biasZ;
+    float accelX;
+    float accelY;
+    float accelZ;
+    float gyroX;
+    float gyroY;
+    float gyroZ;
+    float roll;
+    float pitch;
+    bool calibrated;
+    bool filterInitialized;
+};
+
+ImuState imu = {};
+float cachedHumidity = NAN;
+float cachedAirTemp = NAN;
 
 enum UltrasonicState : uint8_t { US_IDLE, US_TRIGGER_LOW, US_TRIGGER_HIGH, US_WAIT_ECHO };
 UltrasonicState ultrasonicState = US_IDLE;
@@ -163,6 +320,149 @@ void onEchoChanged() {
         echoRiseAtUs = 0;
         echoReady = true;
     }
+}
+
+int16_t decodeInt16(const uint8_t *bytes) {
+    return (int16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
+}
+
+bool readMpuMotion14(int16_t &ax, int16_t &ay, int16_t &az,
+                     int16_t &gx, int16_t &gy, int16_t &gz) {
+    uint8_t bytes[14];
+    Wire.clearWireTimeoutFlag();
+    const int8_t count = I2Cdev::readBytes(
+        MPU6050_DEFAULT_ADDRESS, MPU6050_RA_ACCEL_XOUT_H, 14, bytes,
+        I2CDEV_READ_TIMEOUT_MS);
+    const bool timedOut = Wire.getWireTimeoutFlag();
+    Wire.clearWireTimeoutFlag();
+    if (timedOut) i2cBusTimedOut = true;
+    if (count != 14 || timedOut) return false;
+
+    ax = decodeInt16(bytes + 0);
+    ay = decodeInt16(bytes + 2);
+    az = decodeInt16(bytes + 4);
+    gx = decodeInt16(bytes + 8);
+    gy = decodeInt16(bytes + 10);
+    gz = decodeInt16(bytes + 12);
+    return true;
+}
+
+void updateImuEstimate(uint32_t sampleAtUs, int16_t ax, int16_t ay, int16_t az,
+                       int16_t gx, int16_t gy, int16_t gz) {
+    const uint32_t previousSuccessAtUs = imu.lastSuccessAtUs;
+    imu.lastSuccessAtUs = sampleAtUs;
+    imu.sampleMillis = millis();
+    imu.sequence++;
+    imu.consecutiveFailures = 0;
+    mpuConnected = true;
+
+    imu.accelX = ax * (9.80665f / 16384.0f);
+    imu.accelY = ay * (9.80665f / 16384.0f);
+    imu.accelZ = az * (9.80665f / 16384.0f);
+    const float accelNormG = sqrtf(
+        (float)ax * ax + (float)ay * ay + (float)az * az) / 16384.0f;
+    const float rollAccel = atan2f((float)ay, (float)az) * RAD_TO_DEG;
+    const float pitchAccel = atan2f(
+        -(float)ax, sqrtf((float)ay * ay + (float)az * az)) * RAD_TO_DEG;
+
+    if (!imu.calibrated) {
+        const bool stationary = accelNormG >= 0.8f && accelNormG <= 1.2f
+            && fabsf(gx / 131.0f) <= 5.0f
+            && fabsf(gy / 131.0f) <= 5.0f
+            && fabsf(gz / 131.0f) <= 5.0f;
+        if (stationary) {
+            imu.biasSumX += gx;
+            imu.biasSumY += gy;
+            imu.biasSumZ += gz;
+            imu.calibrationCount++;
+            if (imu.calibrationCount >= GYRO_CALIBRATION_SAMPLES) {
+                imu.biasX = imu.biasSumX / imu.calibrationCount;
+                imu.biasY = imu.biasSumY / imu.calibrationCount;
+                imu.biasZ = imu.biasSumZ / imu.calibrationCount;
+                imu.calibrated = true;
+            }
+        } else {
+            // Bias is valid only after 200 consecutive stationary samples.
+            imu.biasSumX = imu.biasSumY = imu.biasSumZ = 0.0f;
+            imu.calibrationCount = 0;
+        }
+        imu.roll = rollAccel;
+        imu.pitch = pitchAccel;
+        imu.filterInitialized = true;
+    }
+
+    imu.gyroX = (gx - imu.biasX) / 131.0f;
+    imu.gyroY = (gy - imu.biasY) / 131.0f;
+    imu.gyroZ = (gz - imu.biasZ) / 131.0f;
+    if (!imu.calibrated) return;
+
+    float dt = IMU_SAMPLE_INTERVAL_US / 1000000.0f;
+    if (previousSuccessAtUs != 0) {
+        dt = (uint32_t)(sampleAtUs - previousSuccessAtUs) / 1000000.0f;
+    }
+    if (!imu.filterInitialized || dt < 0.002f || dt > 0.05f) {
+        imu.roll = rollAccel;
+        imu.pitch = pitchAccel;
+        imu.filterInitialized = true;
+        return;
+    }
+
+    const float gyroRoll = imu.roll + imu.gyroX * dt;
+    const float gyroPitch = imu.pitch + imu.gyroY * dt;
+    if (accelNormG >= 0.8f && accelNormG <= 1.2f) {
+        const float alpha = 0.5f / (0.5f + dt);
+        imu.roll = alpha * gyroRoll + (1.0f - alpha) * rollAccel;
+        imu.pitch = alpha * gyroPitch + (1.0f - alpha) * pitchAccel;
+    } else {
+        imu.roll = gyroRoll;
+        imu.pitch = gyroPitch;
+    }
+}
+
+void serviceImu() {
+    // MPU and both PCA9685 boards share this bus. A Wire timeout is latched
+    // until reboot so a recovered MPU read cannot silently re-arm servo I/O.
+    if (i2cBusTimedOut) return;
+    const uint32_t nowUs = micros();
+    const uint32_t interval = mpuConnected
+        ? IMU_SAMPLE_INTERVAL_US : IMU_RETRY_INTERVAL_US;
+    const uint32_t elapsed = (uint32_t)(nowUs - imu.lastAttemptAtUs);
+    if (elapsed < interval) return;
+
+    if (mpuConnected && elapsed >= IMU_SAMPLE_INTERVAL_US * 2UL) {
+        const uint32_t missed = elapsed / IMU_SAMPLE_INTERVAL_US - 1UL;
+        const uint32_t total = (uint32_t)imu.missedSamples + missed;
+        imu.missedSamples = total > 65535UL ? 65535U : (uint16_t)total;
+    }
+    // Do not run catch-up bursts after a long servo/DHT transaction.
+    imu.lastAttemptAtUs = nowUs;
+
+    int16_t ax, ay, az, gx, gy, gz;
+    if (!readMpuMotion14(ax, ay, az, gx, gy, gz)) {
+        if (imu.consecutiveFailures < 65535U) imu.consecutiveFailures++;
+        if (imu.consecutiveFailures >= 3U) mpuConnected = false;
+        return;
+    }
+    updateImuEstimate(nowUs, ax, ay, az, gx, gy, gz);
+}
+
+bool imuFresh(uint32_t nowUs) {
+    return imu.lastSuccessAtUs != 0
+        && (uint32_t)(nowUs - imu.lastSuccessAtUs) <= IMU_STALE_US;
+}
+
+uint32_t imuSampleAgeMs(uint32_t nowUs) {
+    if (imu.lastSuccessAtUs == 0) return 300000UL;
+    const uint32_t ageMs = (uint32_t)(nowUs - imu.lastSuccessAtUs) / 1000UL;
+    return ageMs > 300000UL ? 300000UL : ageMs;
+}
+
+const char *imuPostureState(uint32_t nowUs) {
+    if (imu.lastSuccessAtUs == 0 || i2cBusTimedOut
+        || imu.consecutiveFailures >= 3U) return "FAULT";
+    if (!imuFresh(nowUs) || imu.consecutiveFailures > 0) return "STALE";
+    if (!imu.calibrated) return "CALIBRATING";
+    return "ACTIVE";
 }
 
 bool isValidJointAngle(float angle, uint8_t board, uint8_t joint) {
@@ -204,7 +504,79 @@ Adafruit_PWMServoDriver &servoDriver(uint8_t board) {
     return board == 0 ? pcaLeft : pcaRight;
 }
 
+bool frameMatchesNeutralStand(float left[3][3], float right[3][3]) {
+    for (uint8_t leg = 0; leg < 3; ++leg) {
+        for (uint8_t joint = 0; joint < 3; ++joint) {
+            if (fabsf(left[leg][joint] - STAND_COMMAND[0][joint])
+                    > STAND_MATCH_TOLERANCE_DEG
+                || fabsf(right[leg][joint] - STAND_COMMAND[1][joint])
+                    > STAND_MATCH_TOLERANCE_DEG) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+float allowedFrameDeltaDeg(uint32_t elapsedMs) {
+    const float timeLimitedDelta = MAX_JOINT_SPEED_DEG_PER_SEC
+        * elapsedMs / 1000.0f;
+    return timeLimitedDelta < MAX_FRAME_DELTA_DEG
+        ? timeLimitedDelta : MAX_FRAME_DELTA_DEG;
+}
+
+bool frameWithinSlewLimit(float left[3][3], float right[3][3],
+                          uint32_t nowMs) {
+    if (!lastAppliedCommandValid) return false;
+    const uint32_t elapsedMs = (uint32_t)(nowMs - lastAppliedAtMs);
+    const float allowedDelta = allowedFrameDeltaDeg(elapsedMs);
+    for (uint8_t leg = 0; leg < 3; ++leg) {
+        for (uint8_t joint = 0; joint < 3; ++joint) {
+            if (fabsf(left[leg][joint] - lastAppliedCommand[0][leg][joint])
+                    > allowedDelta + SLEW_FLOAT_EPSILON_DEG
+                || fabsf(right[leg][joint] - lastAppliedCommand[1][leg][joint])
+                    > allowedDelta + SLEW_FLOAT_EPSILON_DEG) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Only call after all 18 hardware writes have succeeded. No interrupt reads
+// this state, so copying the arrays before publishing the valid/stand flags is
+// one logical commit for the motion watchdog and the next frame validator.
+void commitAppliedFrame(float left[3][3], float right[3][3]) {
+    for (uint8_t leg = 0; leg < 3; ++leg) {
+        for (uint8_t joint = 0; joint < 3; ++joint) {
+            lastAppliedCommand[0][leg][joint] = left[leg][joint];
+            lastAppliedCommand[1][leg][joint] = right[leg][joint];
+        }
+    }
+    lastAppliedWasNeutralStand = frameMatchesNeutralStand(left, right);
+    lastAppliedAtMs = millis();
+    lastAppliedCommandValid = true;
+}
+
+void commitAppliedStand() {
+    for (uint8_t board = 0; board < 2; ++board) {
+        for (uint8_t leg = 0; leg < 3; ++leg) {
+            for (uint8_t joint = 0; joint < 3; ++joint) {
+                lastAppliedCommand[board][leg][joint] =
+                    STAND_COMMAND[board][joint];
+            }
+        }
+    }
+    lastAppliedWasNeutralStand = true;
+    lastAppliedAtMs = millis();
+    lastAppliedCommandValid = true;
+}
+
 void markServoBoardFault(uint8_t board) {
+    if (Wire.getWireTimeoutFlag()) {
+        i2cBusTimedOut = true;
+        Wire.clearWireTimeoutFlag();
+    }
     pcaReady[board] = false;
     servoHardwareReady = false;
     servoOutputsArmed = false;
@@ -270,7 +642,9 @@ bool standDefault() {
             neutralRight[leg][joint] = STAND_COMMAND[1][joint];
         }
     }
-    return setAllServos(neutral, neutralRight);
+    if (!setAllServos(neutral, neutralRight)) return false;
+    commitAppliedFrame(neutral, neutralRight);
+    return true;
 }
 
 // HELLO is the explicit arm boundary. At boot every PCA9685 channel remains
@@ -312,34 +686,45 @@ bool armStandSlowly() {
             delay(ARM_CHANNEL_DELAY_MS);
         }
     }
+    commitAppliedStand();
     servoOutputsArmed = true;
     return true;
 }
 
 bool controlTxBusy() {
-    return controlTxOffset < controlTxLength;
+    return controlTxCount > 0;
 }
 
-void queueControl(const char *message) {
-    // Raspberry Pi는 프레임 하나마다 ACK를 기다리므로 정상 동작 중 덮어쓰지 않는다.
-    if (controlTxBusy()) return;
-    controlTxLength = (uint16_t)snprintf(controlTx, sizeof(controlTx), "%s\n", message);
-    if (controlTxLength >= sizeof(controlTx)) controlTxLength = sizeof(controlTx) - 1;
-    controlTxOffset = 0;
+bool frameTxBusy() {
+    return frameTxOffset < frameTxLength;
 }
 
-void queueFrameResult(bool accepted, unsigned long sequence, const char *reason) {
-    if (controlTxBusy()) return;
+bool queueControl(const char *message) {
+    if (controlTxCount >= CONTROL_TX_DEPTH) return false;
+    char *slot = controlTx[controlTxTail];
+    uint16_t length = (uint16_t)snprintf(slot, CONTROL_TX_SIZE, "%s\n", message);
+    if (length >= CONTROL_TX_SIZE) length = CONTROL_TX_SIZE - 1;
+    controlTxLength[controlTxTail] = length;
+    controlTxTail = (uint8_t)((controlTxTail + 1U) % CONTROL_TX_DEPTH);
+    controlTxCount++;
+    return true;
+}
+
+bool queueFrameResult(bool accepted, unsigned long sequence, const char *reason) {
+    if (frameTxBusy()) return false;
+    uint16_t length;
     if (accepted) {
-        controlTxLength = (uint16_t)snprintf(
-            controlTx, sizeof(controlTx), "ACK:FRAME:%lu\n", sequence);
+        length = (uint16_t)snprintf(
+            frameTx, sizeof(frameTx), "ACK:FRAME:%lu\n", sequence);
     } else {
-        controlTxLength = (uint16_t)snprintf(
-            controlTx, sizeof(controlTx), "NACK:FRAME:%lu:%s\n",
+        length = (uint16_t)snprintf(
+            frameTx, sizeof(frameTx), "NACK:FRAME:%lu:%s\n",
             sequence, reason == NULL ? "UNKNOWN" : reason);
     }
-    if (controlTxLength >= sizeof(controlTx)) controlTxLength = sizeof(controlTx) - 1;
-    controlTxOffset = 0;
+    if (length >= sizeof(frameTx)) length = sizeof(frameTx) - 1;
+    frameTxLength = length;
+    frameTxOffset = 0;
+    return true;
 }
 
 void writePending(char *buffer, uint16_t length, uint16_t &offset) {
@@ -352,15 +737,50 @@ void writePending(char *buffer, uint16_t length, uint16_t &offset) {
 }
 
 void serviceSerialTransmit() {
-    // SENSOR 한 줄을 보내기 시작했다면 끝까지 보내 JSON/ACK 행이 섞이지 않게 한다.
+    // Once any telemetry line starts, finish it so records never interleave.
+    // At a line boundary control/ACK records always win.
     if (sensorTxOffset > 0 && sensorTxOffset < sensorTxLength) {
         writePending(sensorTx, sensorTxLength, sensorTxOffset);
         if (sensorTxOffset >= sensorTxLength) sensorTxLength = sensorTxOffset = 0;
         return;
     }
+    if (imuTxOffset > 0 && imuTxOffset < imuTxLength) {
+        writePending(imuTx, imuTxLength, imuTxOffset);
+        if (imuTxOffset >= imuTxLength) imuTxLength = imuTxOffset = 0;
+        return;
+    }
+    if (controlTxBusy() && controlTxOffset > 0) {
+        writePending(controlTx[controlTxHead], controlTxLength[controlTxHead],
+                     controlTxOffset);
+        if (controlTxOffset >= controlTxLength[controlTxHead]) {
+            controlTxLength[controlTxHead] = 0;
+            controlTxOffset = 0;
+            controlTxHead = (uint8_t)((controlTxHead + 1U) % CONTROL_TX_DEPTH);
+            controlTxCount--;
+        }
+        return;
+    }
+    if (frameTxBusy()) {
+        writePending(frameTx, frameTxLength, frameTxOffset);
+        if (frameTxOffset >= frameTxLength) {
+            frameTxLength = frameTxOffset = 0;
+        }
+        return;
+    }
     if (controlTxBusy()) {
-        writePending(controlTx, controlTxLength, controlTxOffset);
-        if (controlTxOffset >= controlTxLength) controlTxLength = controlTxOffset = 0;
+        writePending(controlTx[controlTxHead], controlTxLength[controlTxHead],
+                     controlTxOffset);
+        if (controlTxOffset >= controlTxLength[controlTxHead]) {
+            controlTxLength[controlTxHead] = 0;
+            controlTxOffset = 0;
+            controlTxHead = (uint8_t)((controlTxHead + 1U) % CONTROL_TX_DEPTH);
+            controlTxCount--;
+        }
+        return;
+    }
+    if (imuTxLength > 0) {
+        writePending(imuTx, imuTxLength, imuTxOffset);
+        if (imuTxOffset >= imuTxLength) imuTxLength = imuTxOffset = 0;
         return;
     }
     if (sensorTxLength > 0) {
@@ -369,23 +789,54 @@ void serviceSerialTransmit() {
     }
 }
 
+void prepareImuFrame() {
+    if (!handshakeComplete) return;
+    const uint32_t nowUs = micros();
+    if ((uint32_t)(nowUs - imu.lastTxAtUs) < IMU_TX_INTERVAL_US) return;
+    imu.lastTxAtUs = nowUs;
+
+    // latest-only: an unsent record may be replaced; a partial line is atomic.
+    if (imuTxOffset > 0) return;
+    StaticJsonDocument<192> doc;
+    doc["seq"] = imu.sequence;
+    doc["millis"] = imu.sampleMillis;
+    doc["roll"] = roundf(imu.roll * 100.0f) / 100.0f;
+    doc["pitch"] = roundf(imu.pitch * 100.0f) / 100.0f;
+    doc["valid"] = !i2cBusTimedOut && imu.calibrated && imuFresh(nowUs)
+        && imu.consecutiveFailures == 0;
+    doc["calibrated"] = imu.calibrated;
+    doc["sampleAgeMs"] = imuSampleAgeMs(nowUs);
+    doc["consecutiveFailures"] = imu.consecutiveFailures;
+    // The MPU6050 and PCA9685 share this bus.  Once Wire reports a timeout,
+    // software can no longer prove that either sensing or servo writes are
+    // healthy, so expose the reboot-latched hardware fault to the Pi.
+    doc["busFault"] = i2cBusTimedOut;
+
+    if (doc.overflowed()) return;
+    const size_t measuredLength = measureJson(doc);
+    if (measuredLength == 0 || measuredLength + 6 > sizeof(imuTx)) return;
+    memcpy(imuTx, "IMU:", 4);
+    const size_t jsonLength = serializeJson(doc, imuTx + 4, sizeof(imuTx) - 5);
+    imuTx[4 + jsonLength] = '\n';
+    imuTx[5 + jsonLength] = '\0';
+    imuTxLength = (uint16_t)(jsonLength + 5);
+    imuTxOffset = 0;
+}
+
 void prepareSensorFrame(long distanceMm) {
     if (sensorTxLength > 0) return;
 
-    int16_t ax = 0, ay = 0, az = 0, gx = 0, gy = 0, gz = 0;
-    if (mpuConnected) accelgyro.getMotion6(&ax, &ay, &az, &gx, &gy, &gz);
-    const float humidity = dht.readHumidity();
-    const float airTemp = dht.readTemperature();
-
-    StaticJsonDocument<384> doc;
+    const uint32_t nowUs = micros();
+    StaticJsonDocument<512> doc;
     doc["millis"] = millis();
     JsonObject gyro = doc.createNestedObject("gyro");
-    if (mpuConnected) {
-        // MPU6050 기본 범위: gyro ±250 dps(131 LSB/dps), accel ±2g(16384 LSB/g).
-        gyro["gyroX"] = gx / 131.0f; gyro["gyroY"] = gy / 131.0f; gyro["gyroZ"] = gz / 131.0f;
-        gyro["accelX"] = ax * (9.80665f / 16384.0f);
-        gyro["accelY"] = ay * (9.80665f / 16384.0f);
-        gyro["accelZ"] = az * (9.80665f / 16384.0f);
+    if (imu.lastSuccessAtUs != 0) {
+        gyro["gyroX"] = imu.gyroX;
+        gyro["gyroY"] = imu.gyroY;
+        gyro["gyroZ"] = imu.gyroZ;
+        gyro["accelX"] = imu.accelX;
+        gyro["accelY"] = imu.accelY;
+        gyro["accelZ"] = imu.accelZ;
     } else {
         gyro["gyroX"] = nullptr; gyro["gyroY"] = nullptr; gyro["gyroZ"] = nullptr;
         gyro["accelX"] = nullptr; gyro["accelY"] = nullptr; gyro["accelZ"] = nullptr;
@@ -398,14 +849,24 @@ void prepareSensorFrame(long distanceMm) {
     gas["level"] = analogRead(GAS);
     gas["unit"] = "adc";
     JsonObject dht11 = doc.createNestedObject("dht11");
-    if (isnan(airTemp) || isnan(humidity)) {
+    if (isnan(cachedAirTemp) || isnan(cachedHumidity)) {
         dht11["temperature"] = nullptr;
         dht11["humidity"] = nullptr;
     } else {
-        dht11["temperature"] = airTemp;
-        dht11["humidity"] = humidity;
+        dht11["temperature"] = cachedAirTemp;
+        dht11["humidity"] = cachedHumidity;
     }
+    JsonObject posture = doc.createNestedObject("posture");
+    posture["roll"] = imu.roll;
+    posture["pitch"] = imu.pitch;
+    posture["state"] = imuPostureState(nowUs);
+    posture["sampleAgeMs"] = imuSampleAgeMs(nowUs);
+    posture["sequence"] = imu.sequence;
+    posture["sampleRateHz"] = 100.0f;
+    posture["consecutiveFailures"] = imu.consecutiveFailures;
+    posture["busFault"] = i2cBusTimedOut;
 
+    if (doc.overflowed()) return;
     const size_t measuredLength = measureJson(doc);
     if (measuredLength == 0 || measuredLength + 9 > sizeof(sensorTx)) return;
     memcpy(sensorTx, "SENSOR:", 7);
@@ -414,6 +875,30 @@ void prepareSensorFrame(long distanceMm) {
     sensorTx[8 + jsonLength] = '\0';
     sensorTxLength = (uint16_t)(jsonLength + 8);
     sensorTxOffset = 0;
+}
+
+void serviceDht() {
+    const uint32_t nowMs = millis();
+    if (!handshakeComplete || nowMs - lastDhtAt < SENSOR_INTERVAL_MS) return;
+
+    // DHT11 holds the CPU for about 20 ms. A newly accepted joint frame is a
+    // safe slot because Pi waits for this frame's ACK and then holds the pose
+    // for at least 80 ms before sending another frame. In legacy stopped/HOLD
+    // mode, retain the conservative 250 ms serial-quiet requirement.
+    const bool ackWindow = dhtAfterAcceptedFrame && !frameTxBusy()
+        && nowMs - dhtAfterAcceptedFrameAt <= DHT_ACK_WINDOW_MAX_MS;
+    const bool holdWindow = failSafeActive
+        && nowMs - lastCommandAt >= DHT_QUIET_WINDOW_MS;
+    if ((!ackWindow && !holdWindow) || controlTxBusy()
+        || frameTxBusy() || Serial.available() > 0) return;
+
+    // Consume the one-shot ACK window before entering the blocking driver.
+    dhtAfterAcceptedFrame = false;
+    lastDhtAt = nowMs;
+    const float humidity = dht.readHumidity();
+    const float airTemp = dht.readTemperature();
+    cachedHumidity = humidity;
+    cachedAirTemp = airTemp;
 }
 
 void startUltrasonicMeasurement() {
@@ -473,6 +958,10 @@ bool processCommand(const char *json, unsigned long &sequence, const char *&reas
     if (error) { reason = "BAD_JSON"; return false; }
     if (!doc["seq"].is<unsigned long>()) { reason = "NO_SEQ"; return false; }
     sequence = doc["seq"].as<unsigned long>();
+    if (i2cBusTimedOut) { reason = "I2C_TIMEOUT"; return false; }
+    if (failSafeActive && !lastAppliedWasNeutralStand) {
+        reason = "SERIAL_TIMEOUT_LATCHED"; return false;
+    }
     if (!servoOutputsArmed) { reason = "NOT_ARMED"; return false; }
     if (!doc["L"].is<JsonArray>() || !doc["R"].is<JsonArray>()
         || doc["L"].size() != 3 || doc["R"].size() != 3) {
@@ -494,18 +983,62 @@ bool processCommand(const char *json, unsigned long &sequence, const char *&reas
             }
         }
     }
+    const uint32_t frameValidatedAtMs = millis();
+    if (!frameWithinSlewLimit(left, right, frameValidatedAtMs)) {
+        reason = "SLEW_LIMIT"; return false;
+    }
     if (!setAllServos(left, right)) {
         reason = servoHardwareReady ? "CALIBRATION_RANGE" : "SERVO_HW";
         return false;
     }
 
+    commitAppliedFrame(left, right);
     lastCommandAt = millis();
     failSafeActive = false;
     return true;
 }
 
 void processLine(const char *line) {
+    if (strcmp(line, "CLEAR_MOTION_TIMEOUT_LATCH") == 0) {
+        if (!motionLatchStorageReady) {
+            queueControl("NACK:CLEAR_MOTION_TIMEOUT_LATCH:STORAGE");
+            return;
+        }
+        if (!persistentMotionTimeoutLatched) {
+            queueControl("NACK:CLEAR_MOTION_TIMEOUT_LATCH:NO_LATCH");
+            return;
+        }
+        if (servoOutputsArmed || handshakeComplete) {
+            queueControl("NACK:CLEAR_MOTION_TIMEOUT_LATCH:OUTPUTS_ARMED");
+            return;
+        }
+        if (!clearPersistentMotionLatchForSupportedRecovery()) {
+            queueControl("NACK:CLEAR_MOTION_TIMEOUT_LATCH:VERIFY_FAILED");
+            return;
+        }
+        // Keep the SRAM latch asserted. Only a deliberate reset after the
+        // supported on-site procedure may observe the cleared EEPROM record.
+        motionLatchClearPendingReset = true;
+        queueControl("ACK:CLEAR_MOTION_TIMEOUT_LATCH:RESET_REQUIRED");
+        return;
+    }
     if (strcmp(line, "HELLO") == 0) {
+        if (!motionLatchStorageReady) {
+            queueControl("NACK:HELLO:MOTION_LATCH_STORAGE");
+            return;
+        }
+        if (persistentMotionTimeoutLatched || motionLatchClearPendingReset) {
+            queueControl("NACK:HELLO:SERIAL_TIMEOUT_LATCHED");
+            return;
+        }
+        if (i2cBusTimedOut) {
+            queueControl("NACK:HELLO:I2C_TIMEOUT");
+            return;
+        }
+        if (failSafeActive && !lastAppliedWasNeutralStand) {
+            queueControl("NACK:HELLO:SERIAL_TIMEOUT_LATCHED");
+            return;
+        }
         if (!servoHardwareReady) {
             queueControl("NACK:HELLO:SERVO_HW");
             return;
@@ -527,11 +1060,17 @@ void processLine(const char *line) {
     unsigned long sequence = 0;
     const char *reason = NULL;
     bool accepted = processCommand(line, sequence, reason);
-    queueFrameResult(accepted, sequence, reason);
+    const bool responseQueued = queueFrameResult(accepted, sequence, reason);
+    dhtAfterAcceptedFrame = accepted && responseQueued
+        && millis() - lastDhtAt >= SENSOR_INTERVAL_MS;
+    if (dhtAfterAcceptedFrame) dhtAfterAcceptedFrameAt = millis();
 }
 
 void serviceSerialReceive() {
-    while (Serial.available() > 0) {
+    // Any newly arriving writer invalidates the previous one-shot DHT slot.
+    if (Serial.available() > 0) dhtAfterAcceptedFrame = false;
+    while (Serial.available() > 0 && controlTxCount < CONTROL_TX_DEPTH
+           && !frameTxBusy()) {
         const char c = (char)Serial.read();
         if (c == '\n') {
             if (discardInputUntilNewline) {
@@ -560,14 +1099,17 @@ void serviceSerialReceive() {
 void setup() {
     Serial.begin(115200);
     Wire.begin();
+    Wire.setWireTimeout(I2C_WIRE_TIMEOUT_US, true);
+    I2Cdev::readTimeout = I2CDEV_READ_TIMEOUT_MS;
     dht.begin();
     accelgyro.initialize();
+    accelgyro.setDLPFMode(MPU6050_DLPF_BW_42);
+    accelgyro.setRate(9);  // 1 kHz / (1 + 9) = 100 Hz with DLPF enabled.
     mpuConnected = accelgyro.testConnection();
 
     pinMode(TRIG, OUTPUT);
     pinMode(ECHO, INPUT);
     pinMode(GAS, INPUT);
-    pinMode(INTERRUPT_PIN, INPUT);
     digitalWrite(TRIG, LOW);
     attachInterrupt(digitalPinToInterrupt(ECHO), onEchoChanged, CHANGE);
 
@@ -577,9 +1119,20 @@ void setup() {
     if (pcaReady[1]) pcaRight.setPWMFreq(SERVO_FREQ);
     servoHardwareReady = pcaReady[0] && pcaReady[1];
     disableAvailableServoOutputs();
+    if (Wire.getWireTimeoutFlag()) {
+        i2cBusTimedOut = true;
+        Wire.clearWireTimeoutFlag();
+    }
     const bool calibrationLoaded = loadStoredCalibration();
+    motionLatchStorageReady = motionLatchRegionSeparated();
+    persistentMotionTimeoutLatched = !motionLatchStorageReady
+        || loadPersistentMotionLatch();
+    if (persistentMotionTimeoutLatched) failSafeActive = true;
     lastCommandAt = millis();
     lastSensorAt = millis();
+    lastDhtAt = millis();
+    imu.lastAttemptAtUs = micros();
+    imu.lastTxAtUs = micros();
 
     Serial.println(calibrationLoaded
         ? "CALIBRATION:EEPROM_LOADED"
@@ -589,6 +1142,11 @@ void setup() {
     Serial.println(servoHardwareReady
         ? "ARES_READY:OUTPUTS_OFF:HELLO_TO_ARM"
         : "ARES_NOT_READY:SERVO_HW");
+    if (!motionLatchStorageReady) {
+        Serial.println("SAFETY_LOCKOUT:MOTION_LATCH_STORAGE");
+    } else if (persistentMotionTimeoutLatched) {
+        Serial.println("SAFETY_LOCKOUT:MOTION_TIMEOUT_LATCHED:OUTPUTS_OFF");
+    }
     if (!mpuConnected) Serial.println("SENSOR_WARN:MPU6050_FAILED");
 }
 
@@ -602,15 +1160,28 @@ void loop() {
     }
     if (handshakeComplete && !failSafeActive
         && now - lastCommandAt > SERIAL_TIMEOUT_MS) {
-        // Hold the last fully validated frame. Jumping to stand here can make
-        // a robot that lost communication mid-swing fall more violently.
-        // Raspberry Pi reconnect/next accepted frame resumes from this hold.
+        // Never infer contact or support from elapsed time. A verified neutral
+        // stand may resume from idle, but a non-neutral motion pose remains
+        // latched until an operator performs the documented supported recovery.
+        // Neither path automatically moves to stand or disables servo torque.
         failSafeActive = true;
-        queueControl(servoHardwareReady && servoOutputsArmed
-            ? "STATUS:SERIAL_TIMEOUT:HOLD"
-            : "STATUS:SERIAL_TIMEOUT:SERVO_HW_FAILED");
+        if (!servoHardwareReady || !servoOutputsArmed) {
+            queueControl("STATUS:SERIAL_TIMEOUT:SERVO_HW_FAILED");
+        } else if (lastAppliedWasNeutralStand) {
+            queueControl("STATUS:SERIAL_TIMEOUT:IDLE_HOLD");
+        } else {
+            const bool persisted = persistMotionTimeoutLatch();
+            queueControl(persisted
+                ? "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCHED"
+                : "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCH_PERSIST_FAILED");
+        }
     }
 
+    // Move pending ACK/NACK bytes into the UART before any sensor I/O.
+    serviceSerialTransmit();
+    serviceImu();
+    prepareImuFrame();
     serviceSensors();
+    serviceDht();
     serviceSerialTransmit();
 }
