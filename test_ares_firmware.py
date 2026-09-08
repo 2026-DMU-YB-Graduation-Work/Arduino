@@ -77,17 +77,24 @@ class MainSerialFailSafeContractTest(unittest.TestCase):
         speed = re.search(
             r"MAX_JOINT_SPEED_DEG_S\s*=\s*([0-9.]+)", GAIT_SOURCE
         )
-        hold = re.search(
-            r"FRAME_HOLD_AFTER_ACK_SEC\s*=\s*([0-9.]+)", GAIT_SOURCE
+        profiles = re.search(
+            r'GAIT_PROFILE_SETTINGS\s*=\s*\{.*?'
+            r'"SAFE"\s*:\s*\((\d+),\s*([0-9.]+)\).*?'
+            r'"NORMAL"\s*:\s*\((\d+),\s*([0-9.]+)\)',
+            GAIT_SOURCE,
+            re.DOTALL,
         )
         self.assertIsNotNone(delta)
         self.assertIsNotNone(speed)
-        self.assertIsNotNone(hold)
+        self.assertIsNotNone(profiles)
+        safe_hold = float(profiles.group(2))
+        normal_hold = float(profiles.group(4))
         self.assertAlmostEqual(
             float(delta.group(1)),
-            float(speed.group(1)) * float(hold.group(1)),
+            float(speed.group(1)) * safe_hold,
         )
         self.assertEqual(float(speed.group(1)), self.max_speed)
+        self.assertLessEqual(self.max_speed * normal_hold, self.max_delta)
 
     def test_time_gate_boundaries_and_fast_large_frame_rejection(self):
         self.assertFalse(self.accepts_delta(28.0, 5))
