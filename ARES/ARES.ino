@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 #include "simulation_gait.h"
+#include "additional_gaits.h"
 
 // ARES 저속 보행/기립/18서보 캘리브레이션 전용 스케치.
 // 최종 운용 스케치는 Arduino/main/main.ino이며, 두 스케치는 같은 EEPROM trim 형식을 쓴다.
@@ -94,6 +95,9 @@ const LegAddress SIMULATION_LEGS[6] = {
     {LEFT, 0}, {LEFT, 1}, {LEFT, 2},
     {RIGHT, 0}, {RIGHT, 1}, {RIGHT, 2}
 };
+// Same physical tripod groups as RaspberryPi/gait.py; independent of gait selection.
+const uint8_t NEUTRAL_TRIPODS[2][3] = {{0, 4, 2}, {3, 1, 5}};
+constexpr uint16_t ENABLE_TRIPOD_DELAY_MS = 9 * ENABLE_SERVO_DELAY_MS;
 float currentCommand[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT];
 bool boardReady[BOARD_COUNT] = {false, false};
 bool hardwareReady = false;
@@ -105,6 +109,25 @@ bool motionCancelled = false;
 bool i2cBusTimedOut = false;
 uint8_t calibrationIndex = 0;
 uint8_t simulationGaitFrame = 0;
+
+// Selection changes no PWM; K/W/G must re-establish stand before a new pattern.
+const int16_t (*selectedGaitCommands)[18] = SIM_GAIT_CAMERA_FORWARD_COMMANDS;
+uint8_t selectedGaitFrameCount = SIM_GAIT_FRAME_COUNT;
+uint8_t selectedGaitLoopStart = SIM_GAIT_LOOP_START;
+
+void selectGait(uint8_t mode) {
+  selectedGaitCommands = mode == 2 ? RIPPLE_COMMANDS
+      : mode == 3 ? WAVE_COMMANDS : SIM_GAIT_CAMERA_FORWARD_COMMANDS;
+  selectedGaitFrameCount = mode == 2 ? RIPPLE_FRAME_COUNT
+      : mode == 3 ? WAVE_FRAME_COUNT : SIM_GAIT_FRAME_COUNT;
+  selectedGaitLoopStart = mode == 2 ? RIPPLE_LOOP_START
+      : mode == 3 ? WAVE_LOOP_START : SIM_GAIT_LOOP_START;
+  simulationGaitFrame = 0;
+  standReady = false;
+  Serial.print(F("GAIT selected: "));
+  Serial.println(mode == 2 ? F("RIPPLE") : mode == 3 ? F("WAVE") : F("TRIPOD"));
+  Serial.println(F("Pose held. Support body and press K before N, or W/G to stand and run."));
+}
 
 Adafruit_PWMServoDriver &driverFor(uint8_t board) {
   return board == LEFT ? pcaLeft : pcaRight;
@@ -295,11 +318,33 @@ bool waitWithEmergencyCheck(unsigned long durationMs) {
   return true;
 }
 
-bool enableAllAtCurrentPoseSlowly() {
+bool enableAllAtCurrentPoseSlowly(bool tripodGrouped = false) {
   // 18개 채널 활성화가 끝난 뒤에만 보행 가능 상태로 전환한다.
   // 중간에 X/O가 들어오면 일부 채널만 켜진 상태를 남기지 않는다.
   outputsEnabled = false;
   motionCancelled = false;
+  if (tripodGrouped) {
+    for (uint8_t group = 0; group < 2; ++group) {
+      // Write all nine channels without per-servo delays. Separate PCA boards
+      // cannot latch atomically; these are consecutive I2C writes, not exact sync.
+      for (uint8_t member = 0; member < 3; ++member) {
+        const LegAddress leg = SIMULATION_LEGS[NEUTRAL_TRIPODS[group][member]];
+        for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint) {
+          if (checkEmergencyInput() || !applyServo(leg.board, leg.slot, joint)) {
+            disableAllServos();
+            return false;
+          }
+        }
+      }
+      // Unknown unpowered shaft positions cannot be interpolated safely.
+      if (!waitWithEmergencyCheck(ENABLE_TRIPOD_DELAY_MS)) {
+        disableAllServos();
+        return false;
+      }
+    }
+    outputsEnabled = true;
+    return true;
+  }
   for (uint8_t board = 0; board < BOARD_COUNT; ++board) {
     for (uint8_t slot = 0; slot < LEG_COUNT_PER_BOARD; ++slot) {
       for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint) {
@@ -388,10 +433,19 @@ bool slowMechanicalNeutral() {
 
   if (!outputsEnabled) {
     memcpy(currentCommand, target, sizeof(currentCommand));
-    Serial.println(F("Enabling 18 servos one at a time at 90-degree mechanical neutral..."));
-    if (!enableAllAtCurrentPoseSlowly()) return false;
-  } else if (!moveSlowlyTo(target)) {
-    return false;
+    Serial.println(F("Neutral by tripod: LF/RM/LR, then RF/LM/RR."));
+    if (!enableAllAtCurrentPoseSlowly(true)) return false;
+  } else {
+    for (uint8_t group = 0; group < 2; ++group) {
+      float stage[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT];
+      copyCurrent(stage);
+      for (uint8_t member = 0; member < 3; ++member) {
+        const LegAddress leg = SIMULATION_LEGS[NEUTRAL_TRIPODS[group][member]];
+        for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint)
+          stage[leg.board][leg.slot][joint] = target[leg.board][leg.slot][joint];
+      }
+      if (checkEmergencyInput() || !moveSlowlyTo(stage)) return false;
+    }
   }
   simulationGaitFrame = 0;
   Serial.println(F("NEUTRAL OK: all 18 servo shafts are at 90 degrees (PWM center)."));
@@ -401,9 +455,9 @@ bool slowMechanicalNeutral() {
 
 bool loadSimulationFrameFromTable(
     const int16_t gaitCommands[][18],
-    uint8_t frameIndex,
+    uint8_t frameIndex, uint8_t frameCount,
     float target[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT]) {
-  if (frameIndex >= SIM_GAIT_FRAME_COUNT) return false;
+  if (frameIndex >= frameCount) return false;
 
   for (uint8_t legIndex = 0; legIndex < 6; ++legIndex) {
     const LegAddress leg = SIMULATION_LEGS[legIndex];
@@ -438,14 +492,14 @@ bool loadSimulationFrameFromTable(
 }
 
 bool applySimulationFrameFromTable(
-    const int16_t gaitCommands[][18], uint8_t frameIndex) {
+    const int16_t gaitCommands[][18], uint8_t frameIndex, uint8_t frameCount) {
   if (!outputsEnabled || !standReady || calibrationMode || tibiaNeutralMode) {
     Serial.println(F("ERROR: press K for gait-ready stand before simulation gait testing."));
     return false;
   }
 
   float target[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT];
-  if (!loadSimulationFrameFromTable(gaitCommands, frameIndex, target)) return false;
+  if (!loadSimulationFrameFromTable(gaitCommands, frameIndex, frameCount, target)) return false;
   memcpy(currentCommand, target, sizeof(currentCommand));
 
   motionCancelled = false;
@@ -465,19 +519,19 @@ bool applySimulationFrameFromTable(
 bool applySimulationFrame(uint8_t frameIndex) {
   // ARES front is the camera-mounted side, which is planner direction -1.0.
   return applySimulationFrameFromTable(
-      SIM_GAIT_CAMERA_FORWARD_COMMANDS, frameIndex);
+      selectedGaitCommands, frameIndex, selectedGaitFrameCount);
 }
 
 bool executeNextSimulationFrame() {
   Serial.print(F("SIM frame "));
   Serial.print(simulationGaitFrame + 1);
   Serial.print('/');
-  Serial.println(SIM_GAIT_FRAME_COUNT);
+  Serial.println(selectedGaitFrameCount);
   if (!applySimulationFrame(simulationGaitFrame)) return false;
 
   ++simulationGaitFrame;
-  if (simulationGaitFrame >= SIM_GAIT_FRAME_COUNT) {
-    simulationGaitFrame = SIM_GAIT_LOOP_START;
+  if (simulationGaitFrame >= selectedGaitFrameCount) {
+    simulationGaitFrame = selectedGaitLoopStart;
   }
   return true;
 }
@@ -509,17 +563,17 @@ bool runLeftRearLiftTest() {
 
 void runOneSimulationCycle() {
   if (!slowStand()) return;
-  Serial.println(F("Starting one camera-forward low-speed tripod cycle."));
-  for (uint8_t frame = 0; frame < SIM_GAIT_ONE_CYCLE_END; ++frame) {
+  Serial.println(F("Starting camera-forward selected gait: startup + one steady cycle."));
+  for (uint8_t frame = 0; frame < selectedGaitFrameCount; ++frame) {
     if (!applySimulationFrameFromTable(
-            SIM_GAIT_CAMERA_FORWARD_COMMANDS, frame)) return;
+            selectedGaitCommands, frame, selectedGaitFrameCount)) return;
   }
   slowStand();
 }
 
 void runContinuousSimulationGait() {
   if (!slowStand()) return;
-  Serial.println(F("Continuous camera-forward Webots-matched gait. Press X to hold or O for torque off."));
+  Serial.println(F("Continuous camera-forward selected gait. Press X to hold or O for torque off."));
   while (!motionCancelled) {
     if (!executeNextSimulationFrame()) return;
   }
@@ -545,8 +599,8 @@ void restoreFactoryTrims() {
 }
 
 bool simulationGaitTableFitsCalibration(
-    const int16_t gaitCommands[][18], bool reportError) {
-  for (uint8_t frame = 0; frame < SIM_GAIT_FRAME_COUNT; ++frame) {
+    const int16_t gaitCommands[][18], uint8_t frameCount, bool reportError) {
+  for (uint8_t frame = 0; frame < frameCount; ++frame) {
     for (uint8_t legIndex = 0; legIndex < 6; ++legIndex) {
       const LegAddress leg = SIMULATION_LEGS[legIndex];
       for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint) {
@@ -580,9 +634,11 @@ bool simulationGaitTableFitsCalibration(
 }
 
 bool simulationGaitFitsCalibration(bool reportError) {
-  return simulationGaitTableFitsCalibration(SIM_GAIT_COMMANDS, reportError)
+  return simulationGaitTableFitsCalibration(SIM_GAIT_COMMANDS, SIM_GAIT_FRAME_COUNT, reportError)
       && simulationGaitTableFitsCalibration(
-          SIM_GAIT_CAMERA_FORWARD_COMMANDS, reportError);
+          SIM_GAIT_CAMERA_FORWARD_COMMANDS, SIM_GAIT_FRAME_COUNT, reportError)
+      && simulationGaitTableFitsCalibration(RIPPLE_COMMANDS, RIPPLE_FRAME_COUNT, reportError)
+      && simulationGaitTableFitsCalibration(WAVE_COMMANDS, WAVE_FRAME_COUNT, reportError);
 }
 
 bool loadCalibration() {
@@ -827,12 +883,13 @@ void printAllTrims() {
 
 void printHelp() {
   Serial.println(F("\n=== ARES WEBOTS-MATCHED GAIT/CALIBRATION TEST ==="));
-  Serial.println(F("S : supported test / all 18 servo shafts to 90-degree neutral"));
+  Serial.println(F("S : 90-degree neutral by tripod A (LF/RM/LR), then B (RF/LM/RR)"));
   Serial.println(F("K : calibrated gait-ready stand / reset gait frames"));
-  Serial.println(F("N : execute the next Webots gait frame"));
+  Serial.println(F("1/2/3 : select Tripod/Ripple/Wave (then K before N)"));
+  Serial.println(F("N : execute the next selected gait frame"));
   Serial.println(F("L : supported LR-only 30 mm lift test"));
   Serial.println(F("W : stand + one camera-forward low-speed cycle + stand"));
-  Serial.println(F("G : continuous Webots-matched low-speed gait"));
+  Serial.println(F("G : continuous selected low-speed gait"));
   Serial.println(F("X : cancel current interpolation and hold pose"));
   Serial.println(F("O : immediately disable all servo torque"));
   Serial.println(F("C : enter calibration mode (only one servo powered)"));
@@ -879,6 +936,7 @@ void loop() {
   if (Serial.available() <= 0) return;
   const char command = Serial.read();
   switch (command) {
+    case '1': case '2': case '3': selectGait(command - '0'); break;
     case 's': case 'S': slowMechanicalNeutral(); break;
     case 'k': case 'K': slowStand(); break;
     case 'n': case 'N': executeNextSimulationFrame(); break;

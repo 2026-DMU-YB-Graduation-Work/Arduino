@@ -4,6 +4,7 @@
 #include "DHT.h"
 #include "I2Cdev.h"
 #include "MPU6050.h"
+#include "ImuDevice.h"
 #include "Wire.h"
 #include <Adafruit_PWMServoDriver.h>
 #include <ArduinoJson.h>
@@ -54,7 +55,6 @@ Adafruit_PWMServoDriver pcaRight(0x41);
 #define GAS A0
 
 DHT dht(DHTPIN, DHTTYPE);
-MPU6050 accelgyro;
 
 // Antdroid antfirm의 좌/우 관절 범위와 기본 기립 명령.
 const float JOINT_MIN[2][3] = {
@@ -261,6 +261,7 @@ unsigned long lastDhtAt = 0;
 bool failSafeActive = false;
 bool handshakeComplete = false;
 bool mpuConnected = false;
+uint8_t imuIdentity = 0;
 bool i2cBusTimedOut = false;
 bool dhtAfterAcceptedFrame = false;
 uint32_t dhtAfterAcceptedFrameAt = 0;
@@ -324,6 +325,30 @@ void onEchoChanged() {
 
 int16_t decodeInt16(const uint8_t *bytes) {
     return (int16_t)(((uint16_t)bytes[0] << 8) | bytes[1]);
+}
+
+struct ImuRegisterIO {
+    bool finish(bool success) {
+        const bool timeout = Wire.getWireTimeoutFlag();
+        if (timeout) i2cBusTimedOut = true;
+        Wire.clearWireTimeoutFlag();
+        return success && !i2cBusTimedOut;
+    }
+    bool read(uint8_t reg, uint8_t &value) {
+        if (i2cBusTimedOut) return false;
+        return finish(I2Cdev::readBytes(MPU6050_DEFAULT_ADDRESS, reg, 1,
+            &value, I2CDEV_READ_TIMEOUT_MS) == 1);
+    }
+    bool write(uint8_t reg, uint8_t value) {
+        if (i2cBusTimedOut) return false;
+        return finish(I2Cdev::writeByte(MPU6050_DEFAULT_ADDRESS, reg, value));
+    }
+    void settle() { delay(30); }
+};
+
+bool initializeConnectedImu() {
+    ImuRegisterIO io;
+    return initializeImuDevice(io, imuIdentity);
 }
 
 bool readMpuMotion14(int16_t &ax, int16_t &ay, int16_t &az,
@@ -436,6 +461,14 @@ void serviceImu() {
     }
     // Do not run catch-up bursts after a long servo/DHT transaction.
     imu.lastAttemptAtUs = nowUs;
+
+    // Never accept motion bytes from an unidentified/unconfigured device.
+    if (!mpuConnected) {
+        mpuConnected = initializeConnectedImu();
+        if (!mpuConnected) return;
+        // Initialization may wait for the sensor clock; sample on the next tick.
+        return;
+    }
 
     int16_t ax, ay, az, gx, gy, gz;
     if (!readMpuMotion14(ax, ay, az, gx, gy, gz)) {
@@ -1102,10 +1135,7 @@ void setup() {
     Wire.setWireTimeout(I2C_WIRE_TIMEOUT_US, true);
     I2Cdev::readTimeout = I2CDEV_READ_TIMEOUT_MS;
     dht.begin();
-    accelgyro.initialize();
-    accelgyro.setDLPFMode(MPU6050_DLPF_BW_42);
-    accelgyro.setRate(9);  // 1 kHz / (1 + 9) = 100 Hz with DLPF enabled.
-    mpuConnected = accelgyro.testConnection();
+    mpuConnected = initializeConnectedImu();
 
     pinMode(TRIG, OUTPUT);
     pinMode(ECHO, INPUT);
@@ -1147,7 +1177,9 @@ void setup() {
     } else if (persistentMotionTimeoutLatched) {
         Serial.println("SAFETY_LOCKOUT:MOTION_TIMEOUT_LATCHED:OUTPUTS_OFF");
     }
-    if (!mpuConnected) Serial.println("SENSOR_WARN:MPU6050_FAILED");
+    Serial.print("IMU:WHO_AM_I=0x");
+    Serial.println(imuIdentity, HEX);
+    Serial.println(mpuConnected ? "IMU:CONFIG_VERIFIED" : "SENSOR_WARN:IMU_INIT_FAILED");
 }
 
 void loop() {
