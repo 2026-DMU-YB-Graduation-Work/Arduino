@@ -108,12 +108,12 @@ bool tibiaNeutralMode = false;
 bool motionCancelled = false;
 bool i2cBusTimedOut = false;
 uint8_t calibrationIndex = 0;
-uint8_t simulationGaitFrame = 0;
+uint16_t simulationGaitFrame = 0;
 
 // Selection changes no PWM; K/W/G must re-establish stand before a new pattern.
 const int16_t (*selectedGaitCommands)[18] = SIM_GAIT_CAMERA_FORWARD_COMMANDS;
-uint8_t selectedGaitFrameCount = SIM_GAIT_FRAME_COUNT;
-uint8_t selectedGaitLoopStart = SIM_GAIT_LOOP_START;
+uint16_t selectedGaitFrameCount = SIM_GAIT_FRAME_COUNT;
+uint16_t selectedGaitLoopStart = SIM_GAIT_LOOP_START;
 
 void selectGait(uint8_t mode) {
   selectedGaitCommands = mode == 2 ? RIPPLE_COMMANDS
@@ -300,6 +300,13 @@ bool checkEmergencyInput() {
       disableAllServos();
       return true;
     }
+    if (command >= '1' && command <= '3') {
+      // Selection is also available during G/W/K; never silently discard it.
+      // Hold this pose and require a supported stand before the next pattern.
+      motionCancelled = true;
+      selectGait(command - '0');
+      return true;
+    }
     if (command == 'x' || command == 'X') {
       motionCancelled = true;
       Serial.println(F("MOTION HOLD: interpolation cancelled at current pose."));
@@ -455,7 +462,7 @@ bool slowMechanicalNeutral() {
 
 bool loadSimulationFrameFromTable(
     const int16_t gaitCommands[][18],
-    uint8_t frameIndex, uint8_t frameCount,
+    uint16_t frameIndex, uint16_t frameCount,
     float target[BOARD_COUNT][LEG_COUNT_PER_BOARD][JOINT_COUNT]) {
   if (frameIndex >= frameCount) return false;
 
@@ -492,7 +499,7 @@ bool loadSimulationFrameFromTable(
 }
 
 bool applySimulationFrameFromTable(
-    const int16_t gaitCommands[][18], uint8_t frameIndex, uint8_t frameCount) {
+    const int16_t gaitCommands[][18], uint16_t frameIndex, uint16_t frameCount) {
   if (!outputsEnabled || !standReady || calibrationMode || tibiaNeutralMode) {
     Serial.println(F("ERROR: press K for gait-ready stand before simulation gait testing."));
     return false;
@@ -516,7 +523,7 @@ bool applySimulationFrameFromTable(
   return waitWithEmergencyCheck(SIM_GAIT_FRAME_DELAY_MS);
 }
 
-bool applySimulationFrame(uint8_t frameIndex) {
+bool applySimulationFrame(uint16_t frameIndex) {
   // ARES front is the camera-mounted side, which is planner direction -1.0.
   return applySimulationFrameFromTable(
       selectedGaitCommands, frameIndex, selectedGaitFrameCount);
@@ -564,7 +571,7 @@ bool runLeftRearLiftTest() {
 void runOneSimulationCycle() {
   if (!slowStand()) return;
   Serial.println(F("Starting camera-forward selected gait: startup + one steady cycle."));
-  for (uint8_t frame = 0; frame < selectedGaitFrameCount; ++frame) {
+  for (uint16_t frame = 0; frame < selectedGaitFrameCount; ++frame) {
     if (!applySimulationFrameFromTable(
             selectedGaitCommands, frame, selectedGaitFrameCount)) return;
   }
@@ -599,8 +606,8 @@ void restoreFactoryTrims() {
 }
 
 bool simulationGaitTableFitsCalibration(
-    const int16_t gaitCommands[][18], uint8_t frameCount, bool reportError) {
-  for (uint8_t frame = 0; frame < frameCount; ++frame) {
+    const int16_t gaitCommands[][18], uint16_t frameCount, bool reportError) {
+  for (uint16_t frame = 0; frame < frameCount; ++frame) {
     for (uint8_t legIndex = 0; legIndex < 6; ++legIndex) {
       const LegAddress leg = SIMULATION_LEGS[legIndex];
       for (uint8_t joint = 0; joint < JOINT_COUNT; ++joint) {

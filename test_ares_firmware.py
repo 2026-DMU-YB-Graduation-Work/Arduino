@@ -46,6 +46,185 @@ class AresI2cFailSafeContractTest(unittest.TestCase):
         self.assertNotIn("if (i2cBusTimedOut) return", disable_servo)
 
 
+class MainOptionalImuContractTest(unittest.TestCase):
+    def test_serial_receive_accepts_lf_cr_and_crlf_line_endings(self):
+        receiver = MAIN_SOURCE.split("void serviceSerialReceive", 1)[1].split(
+            "void setup", 1
+        )[0]
+        self.assertIn("if (c == '\\n' || c == '\\r')", receiver)
+        self.assertIn("if (inputLength > 0)", receiver)
+
+    def test_setup_defers_all_imu_initialization_until_hello(self):
+        setup = MAIN_SOURCE.split("void setup()", 1)[1].split("void loop()", 1)[0]
+        self.assertNotIn("initializeConnectedImu()", setup)
+        self.assertIn("IMU:DEFERRED:HELLO_SELECTS_MODE", setup)
+
+    def test_disabled_mode_performs_no_imu_service_or_high_rate_transmit(self):
+        service = MAIN_SOURCE.split("void serviceImu()", 1)[1].split(
+            "bool imuFresh", 1
+        )[0]
+        self.assertIn("imuMode != IMU_MODE_ENABLED", service)
+        self.assertLess(
+            service.index("imuMode != IMU_MODE_ENABLED"),
+            service.index("initializeConnectedImu()"),
+        )
+        prepare = MAIN_SOURCE.split("void prepareImuFrame()", 1)[1].split(
+            "void prepareSensorFrame", 1
+        )[0]
+        self.assertIn("imuMode != IMU_MODE_ENABLED", prepare)
+
+    def test_hello_preserves_enabled_protocol_and_adds_exact_off_ack(self):
+        hello = MAIN_SOURCE.split("void processLine", 1)[1].split(
+            "void serviceSerialReceive", 1
+        )[0]
+        self.assertIn('strcmp(line, "HELLO") == 0', hello)
+        self.assertIn('strcmp(line, "HELLO:IMU_OFF") == 0', hello)
+        self.assertIn('"ACK:HELLO:IMU_OFF" : "ACK:HELLO"', hello)
+        self.assertIn('queueControl("NACK:HELLO:IMU_MODE_LOCKED")', hello)
+        self.assertIn('queueControl("NACK:HELLO:IMU_WARMING_UP")', hello)
+
+    def test_pre_arm_imu_timeout_requires_pca_revalidation_before_retry(self):
+        imu_io = MAIN_SOURCE.split("struct ImuRegisterIO", 1)[1].split(
+            "bool initializeConnectedImu", 1
+        )[0]
+        self.assertIn("!servoOutputsArmed && !handshakeComplete", imu_io)
+        self.assertIn("preArmImuTimeout = true", imu_io)
+        self.assertIn("runtimeImuTimeoutPending = true", imu_io)
+        self.assertIn("i2cBusTimedOut || preArmImuTimeout", imu_io)
+
+        service = MAIN_SOURCE.split("void serviceImu()", 1)[1].split(
+            "bool imuFresh", 1
+        )[0]
+        self.assertIn("|| preArmImuTimeout", service)
+
+        recovery = MAIN_SOURCE.split(
+            "bool revalidateServoHardwareOutputsOff", 1
+        )[1].split("bool setAllServos", 1)[0]
+        self.assertIn("pcaReady[0] = pcaLeft.begin();", recovery)
+        self.assertIn("pcaReady[1] = pcaRight.begin();", recovery)
+        self.assertIn("disableAvailableServoOutputs();", recovery)
+        self.assertIn("i2cBusTimedOut = true;", recovery)
+
+        hello = MAIN_SOURCE.split("void processLine", 1)[1].split(
+            "void serviceSerialReceive", 1
+        )[0]
+        probe = hello.index("preArmPcaControllersReachableReadOnly()")
+        revalidate = hello.index("revalidateServoHardwareOutputsOff()")
+        clear = hello.index("preArmImuTimeout = false")
+        warming_before_revalidation = hello.index(
+            'queueControl("NACK:HELLO:IMU_WARMING_UP")', probe
+        )
+        warming_after_revalidation = hello.index(
+            'queueControl("NACK:HELLO:IMU_WARMING_UP")', clear
+        )
+        arm = hello.index("armStandSlowly()")
+        self.assertLess(probe, warming_before_revalidation)
+        self.assertLess(warming_before_revalidation, revalidate)
+        self.assertLess(probe, revalidate)
+        self.assertLess(revalidate, clear)
+        self.assertLess(clear, warming_after_revalidation)
+        self.assertLess(warming_after_revalidation, arm)
+
+    def test_runtime_imu_timeout_is_isolated_only_after_read_only_pca_probes(self):
+        recovery = MAIN_SOURCE.split(
+            "bool recoverSharedBusAfterRuntimeImuTimeout", 1
+        )[1].split("struct ImuState", 1)[0]
+        self.assertIn("probeI2cRegisterReadOnly(0x40, 0x00)", recovery)
+        self.assertIn("probeI2cRegisterReadOnly(0x41, 0x00)", recovery)
+        self.assertNotIn("pcaLeft.begin", recovery)
+        self.assertNotIn("setPWM", recovery)
+        self.assertLess(
+            recovery.index("leftReachable && rightReachable"),
+            recovery.index("i2cBusTimedOut = true"),
+        )
+
+        service = MAIN_SOURCE.split("void serviceImu()", 1)[1].split(
+            "bool imuFresh", 1
+        )[0]
+        self.assertIn("runtimeImuTimeoutPending", service)
+        self.assertIn("recoverSharedBusAfterRuntimeImuTimeout()", service)
+        self.assertIn("mpuConnected = false", service)
+
+    def test_imu_calibrates_while_outputs_are_off_before_arm(self):
+        self.assertIn(
+            "#define GYRO_CALIBRATION_STATIONARY_DPS 10.0f", MAIN_SOURCE
+        )
+        estimate = MAIN_SOURCE.split("void updateImuEstimate", 1)[1].split(
+            "void serviceImu", 1
+        )[0]
+        self.assertEqual(
+            3, estimate.count("GYRO_CALIBRATION_STATIONARY_DPS")
+        )
+
+        hello = MAIN_SOURCE.split("void processLine", 1)[1].split(
+            "void serviceSerialReceive", 1
+        )[0]
+        calibration_gate = hello.index(
+            "imuMode == IMU_MODE_ENABLED && !imu.calibrated"
+        )
+        arm = hello.index("armStandSlowly()")
+        self.assertLess(calibration_gate, arm)
+        self.assertIn("NACK:HELLO:IMU_WARMING_UP", hello[calibration_gate:arm])
+
+    def test_mode_is_selected_before_optional_init_and_cannot_downgrade(self):
+        hello = MAIN_SOURCE.split("void processLine", 1)[1].split(
+            "void serviceSerialReceive", 1
+        )[0]
+        mode_lock = hello.index(
+            "imuMode != IMU_MODE_UNSELECTED && imuMode != requestedMode"
+        )
+        selection = hello.index("imuMode = requestedMode")
+        initialization = hello.index("initializeConnectedImu()")
+        arm = hello.index("armStandSlowly()")
+        self.assertLess(mode_lock, selection)
+        self.assertLess(selection, initialization)
+        self.assertLess(initialization, arm)
+        self.assertIn(
+            'if (i2cBusTimedOut) {\n'
+            '                    queueControl("NACK:HELLO:I2C_TIMEOUT")',
+            hello,
+        )
+
+    def test_disabled_sensor_payload_is_explicit_and_bus_fault_is_preserved(self):
+        sensor = MAIN_SOURCE.split("void prepareSensorFrame", 1)[1].split(
+            "void serviceDht", 1
+        )[0]
+        self.assertIn(
+            'posture["imuEnabled"] = imuMode == IMU_MODE_ENABLED;', sensor
+        )
+        self.assertIn('if (imuMode == IMU_MODE_DISABLED)', sensor)
+        self.assertIn('posture["roll"] = nullptr;', sensor)
+        self.assertIn('posture["pitch"] = nullptr;', sensor)
+        disabled = sensor.split(
+            'if (imuMode == IMU_MODE_DISABLED) {', 2
+        )[2].split("} else {", 1)[0]
+        self.assertIn('posture["sampleAgeMs"] = 0;', disabled)
+        self.assertIn('posture["sequence"] = 0;', disabled)
+        self.assertIn('posture["sampleRateHz"] = 0;', disabled)
+        self.assertIn('posture["consecutiveFailures"] = 0;', disabled)
+        self.assertIn('posture["busFault"] = i2cBusTimedOut;', sensor)
+        posture_state = MAIN_SOURCE.split(
+            "const char *imuPostureState", 1
+        )[1].split("bool isValidJointAngle", 1)[0]
+        self.assertIn('return "DISABLED"', posture_state)
+
+    def test_optional_imu_does_not_bypass_pca_or_frame_safety(self):
+        setup = MAIN_SOURCE.split("void setup()", 1)[1].split("void loop()", 1)[0]
+        self.assertIn("pcaReady[0] = pcaLeft.begin();", setup)
+        self.assertIn("pcaReady[1] = pcaRight.begin();", setup)
+        self.assertIn("i2cBusTimedOut = true;", setup)
+        command = MAIN_SOURCE.split("bool processCommand", 1)[1].split(
+            "void processLine", 1
+        )[0]
+        self.assertIn('if (i2cBusTimedOut) { reason = "I2C_TIMEOUT";', command)
+        self.assertNotIn("IMU_MODE_DISABLED", command)
+        servo_apply = MAIN_SOURCE.split("bool setAllServos", 1)[1].split(
+            "bool standDefault", 1
+        )[0]
+        self.assertIn("disableAvailableServoOutputs();", servo_apply)
+        self.assertNotIn("IMU_MODE_DISABLED", servo_apply)
+
+
 class MainSerialFailSafeContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -161,10 +340,9 @@ class MainSerialFailSafeContractTest(unittest.TestCase):
         self.assertIn("|| !motionLatchRecordIsClear(stored)", load)
 
     def test_motion_timeout_is_persisted_once_before_latched_status(self):
-        loop = MAIN_SOURCE.split("void loop()", 1)[1]
-        timeout = loop.split(
-            "if (handshakeComplete && !failSafeActive", 1
-        )[1].split("// Move pending ACK/NACK", 1)[0]
+        timeout = MAIN_SOURCE.split("void serviceMotionWatchdog()", 1)[1].split(
+            "bool processCommand", 1
+        )[0]
         self.assertLess(
             timeout.index("persistMotionTimeoutLatch"),
             timeout.index("MOTION_HOLD_LATCHED"),
@@ -263,10 +441,9 @@ class MainSerialFailSafeContractTest(unittest.TestCase):
         self.assertIn("NACK:HELLO:SERIAL_TIMEOUT_LATCHED", hello)
 
     def test_timeout_holds_without_stand_or_torque_off(self):
-        loop = MAIN_SOURCE.split("void loop()", 1)[1]
-        timeout = loop.split(
-            "if (handshakeComplete && !failSafeActive", 1
-        )[1].split("// Move pending ACK/NACK", 1)[0]
+        timeout = MAIN_SOURCE.split("void serviceMotionWatchdog()", 1)[1].split(
+            "bool processCommand", 1
+        )[0]
         self.assertIn("STATUS:SERIAL_TIMEOUT:IDLE_HOLD", timeout)
         self.assertIn("STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCHED", timeout)
         self.assertNotIn("standDefault", timeout)

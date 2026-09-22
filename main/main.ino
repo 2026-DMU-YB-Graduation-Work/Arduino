@@ -34,11 +34,13 @@ Adafruit_PWMServoDriver pcaRight(0x41);
 #define I2C_WIRE_TIMEOUT_US 5000UL
 #define I2CDEV_READ_TIMEOUT_MS 5
 #define GYRO_CALIBRATION_SAMPLES 200
+#define GYRO_CALIBRATION_STATIONARY_DPS 10.0f
 #define DHT_QUIET_WINDOW_MS 250UL
 #define DHT_ACK_WINDOW_MAX_MS 100UL
+#define DHT_CACHE_MAX_AGE_MS 5000UL
 #define MAX_FRAME_LEN 255
-#define SENSOR_TX_SIZE 512
-#define IMU_TX_SIZE 192
+#define SENSOR_TX_SIZE 640
+#define IMU_TX_SIZE 224
 #define CONTROL_TX_SIZE 96
 #define CONTROL_TX_DEPTH 4
 
@@ -127,6 +129,7 @@ static_assert(sizeof(PersistentMotionLatch) == 12,
 bool motionLatchStorageReady = false;
 bool persistentMotionTimeoutLatched = false;
 bool motionLatchClearPendingReset = false;
+bool calibrationLoaded = false;
 
 uint32_t calibrationChecksum(const StoredCalibration &data) {
     const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&data);
@@ -258,11 +261,21 @@ uint16_t imuTxOffset = 0;
 unsigned long lastCommandAt = 0;
 unsigned long lastSensorAt = 0;
 unsigned long lastDhtAt = 0;
+uint32_t lastDhtSuccessAt = 0;
 bool failSafeActive = false;
 bool handshakeComplete = false;
 bool mpuConnected = false;
 uint8_t imuIdentity = 0;
 bool i2cBusTimedOut = false;
+bool preArmImuTimeout = false;
+bool runtimeImuTimeoutPending = false;
+enum I2cFaultSource : uint8_t {
+    I2C_FAULT_NONE, I2C_FAULT_PCA_0X40, I2C_FAULT_PCA_0X41,
+    I2C_FAULT_PCA_BOTH, I2C_FAULT_OTHER
+};
+I2cFaultSource i2cFaultSource = I2C_FAULT_NONE;
+enum ImuMode : uint8_t { IMU_MODE_UNSELECTED, IMU_MODE_ENABLED, IMU_MODE_DISABLED };
+ImuMode imuMode = IMU_MODE_UNSELECTED;
 bool dhtAfterAcceptedFrame = false;
 uint32_t dhtAfterAcceptedFrameAt = 0;
 bool pcaReady[2] = {false, false};
@@ -273,13 +286,73 @@ bool lastAppliedCommandValid = false;
 bool lastAppliedWasNeutralStand = false;
 uint32_t lastAppliedAtMs = 0;
 
+const char *i2cFaultSourceName() {
+    switch (i2cFaultSource) {
+        case I2C_FAULT_PCA_0X40: return "PCA_0X40";
+        case I2C_FAULT_PCA_0X41: return "PCA_0X41";
+        case I2C_FAULT_PCA_BOTH: return "PCA_BOTH";
+        case I2C_FAULT_OTHER: return "OTHER";
+        default: return "NONE";
+    }
+}
+
+bool probeI2cRegisterReadOnly(uint8_t address, uint8_t reg) {
+    Wire.clearWireTimeoutFlag();
+    Wire.beginTransmission(address);
+    Wire.write(reg);
+    const uint8_t txStatus = Wire.endTransmission(false);
+    const bool txTimedOut = Wire.getWireTimeoutFlag();
+    Wire.clearWireTimeoutFlag();
+    if (txTimedOut || txStatus != 0) return false;
+
+    const uint8_t received = Wire.requestFrom(address, (uint8_t)1);
+    const bool rxTimedOut = Wire.getWireTimeoutFlag();
+    Wire.clearWireTimeoutFlag();
+    if (rxTimedOut || received != 1 || Wire.available() < 1) return false;
+    (void)Wire.read();
+    return true;
+}
+
+bool recoverSharedBusAfterRuntimeImuTimeout() {
+    if (!runtimeImuTimeoutPending) return true;
+    runtimeImuTimeoutPending = false;
+
+    // An MPU timeout alone does not prove actuator I/O is lost. Read MODE1
+    // without changing either PCA9685. Only an unreachable actuator controller
+    // escalates the transient IMU timeout into the reboot-latched bus fault.
+    const bool leftReachable = probeI2cRegisterReadOnly(0x40, 0x00);
+    const bool rightReachable = probeI2cRegisterReadOnly(0x41, 0x00);
+    if (leftReachable && rightReachable) return true;
+
+    if (!leftReachable) pcaReady[0] = false;
+    if (!rightReachable) pcaReady[1] = false;
+    i2cFaultSource = !leftReachable && !rightReachable
+        ? I2C_FAULT_PCA_BOTH
+        : (!leftReachable ? I2C_FAULT_PCA_0X40 : I2C_FAULT_PCA_0X41);
+    i2cBusTimedOut = true;
+    servoHardwareReady = false;
+    servoOutputsArmed = false;
+    return false;
+}
+
+bool preArmPcaControllersReachableReadOnly() {
+    // Outputs are still OFF. A sensor can temporarily hold the shared bus
+    // during power-up, so do not convert the first failed probe into a reboot
+    // latch. Refuse ARM and let the bounded Pi handshake retry instead.
+    const bool leftReachable = probeI2cRegisterReadOnly(0x40, 0x00);
+    const bool rightReachable = probeI2cRegisterReadOnly(0x41, 0x00);
+    return leftReachable && rightReachable;
+}
+
 struct ImuState {
     uint32_t sequence;
     uint32_t lastAttemptAtUs;
     uint32_t lastSuccessAtUs;
     uint32_t sampleMillis;
     uint32_t lastTxAtUs;
+    uint32_t lastTxSequence;
     uint16_t consecutiveFailures;
+    uint16_t lastTxConsecutiveFailures;
     uint16_t missedSamples;
     uint16_t calibrationCount;
     float biasSumX;
@@ -298,6 +371,8 @@ struct ImuState {
     float pitch;
     bool calibrated;
     bool filterInitialized;
+    bool txStateInitialized;
+    bool lastTxBusFault;
 };
 
 ImuState imu = {};
@@ -330,17 +405,26 @@ int16_t decodeInt16(const uint8_t *bytes) {
 struct ImuRegisterIO {
     bool finish(bool success) {
         const bool timeout = Wire.getWireTimeoutFlag();
-        if (timeout) i2cBusTimedOut = true;
+        if (timeout) {
+            if (!servoOutputsArmed && !handshakeComplete) {
+                preArmImuTimeout = true;
+            } else {
+                runtimeImuTimeoutPending = true;
+            }
+        }
         Wire.clearWireTimeoutFlag();
-        return success && !i2cBusTimedOut;
+        return success && !i2cBusTimedOut && !preArmImuTimeout
+            && !runtimeImuTimeoutPending;
     }
     bool read(uint8_t reg, uint8_t &value) {
-        if (i2cBusTimedOut) return false;
+        if (i2cBusTimedOut || preArmImuTimeout
+            || runtimeImuTimeoutPending) return false;
         return finish(I2Cdev::readBytes(MPU6050_DEFAULT_ADDRESS, reg, 1,
             &value, I2CDEV_READ_TIMEOUT_MS) == 1);
     }
     bool write(uint8_t reg, uint8_t value) {
-        if (i2cBusTimedOut) return false;
+        if (i2cBusTimedOut || preArmImuTimeout
+            || runtimeImuTimeoutPending) return false;
         return finish(I2Cdev::writeByte(MPU6050_DEFAULT_ADDRESS, reg, value));
     }
     void settle() { delay(30); }
@@ -360,7 +444,13 @@ bool readMpuMotion14(int16_t &ax, int16_t &ay, int16_t &az,
         I2CDEV_READ_TIMEOUT_MS);
     const bool timedOut = Wire.getWireTimeoutFlag();
     Wire.clearWireTimeoutFlag();
-    if (timedOut) i2cBusTimedOut = true;
+    if (timedOut) {
+        if (!servoOutputsArmed && !handshakeComplete) {
+            preArmImuTimeout = true;
+        } else {
+            runtimeImuTimeoutPending = true;
+        }
+    }
     if (count != 14 || timedOut) return false;
 
     ax = decodeInt16(bytes + 0);
@@ -392,9 +482,9 @@ void updateImuEstimate(uint32_t sampleAtUs, int16_t ax, int16_t ay, int16_t az,
 
     if (!imu.calibrated) {
         const bool stationary = accelNormG >= 0.8f && accelNormG <= 1.2f
-            && fabsf(gx / 131.0f) <= 5.0f
-            && fabsf(gy / 131.0f) <= 5.0f
-            && fabsf(gz / 131.0f) <= 5.0f;
+            && fabsf(gx / 131.0f) <= GYRO_CALIBRATION_STATIONARY_DPS
+            && fabsf(gy / 131.0f) <= GYRO_CALIBRATION_STATIONARY_DPS
+            && fabsf(gz / 131.0f) <= GYRO_CALIBRATION_STATIONARY_DPS;
         if (stationary) {
             imu.biasSumX += gx;
             imu.biasSumY += gy;
@@ -445,9 +535,16 @@ void updateImuEstimate(uint32_t sampleAtUs, int16_t ax, int16_t ay, int16_t az,
 }
 
 void serviceImu() {
-    // MPU and both PCA9685 boards share this bus. A Wire timeout is latched
-    // until reboot so a recovered MPU read cannot silently re-arm servo I/O.
-    if (i2cBusTimedOut) return;
+    // IMU_OFF is selected before ARM and deliberately performs no MPU I/O.
+    // A runtime MPU timeout is isolated only if read-only probes prove that
+    // both shared-bus actuator controllers remain reachable.
+    if (imuMode != IMU_MODE_ENABLED || i2cBusTimedOut
+        || preArmImuTimeout) return;
+    if (runtimeImuTimeoutPending) {
+        mpuConnected = false;
+        recoverSharedBusAfterRuntimeImuTimeout();
+        return;
+    }
     const uint32_t nowUs = micros();
     const uint32_t interval = mpuConnected
         ? IMU_SAMPLE_INTERVAL_US : IMU_RETRY_INTERVAL_US;
@@ -465,6 +562,12 @@ void serviceImu() {
     // Never accept motion bytes from an unidentified/unconfigured device.
     if (!mpuConnected) {
         mpuConnected = initializeConnectedImu();
+        if (runtimeImuTimeoutPending) {
+            if (imu.consecutiveFailures < 65535U) imu.consecutiveFailures++;
+            mpuConnected = false;
+            recoverSharedBusAfterRuntimeImuTimeout();
+            return;
+        }
         if (!mpuConnected) return;
         // Initialization may wait for the sensor clock; sample on the next tick.
         return;
@@ -473,6 +576,11 @@ void serviceImu() {
     int16_t ax, ay, az, gx, gy, gz;
     if (!readMpuMotion14(ax, ay, az, gx, gy, gz)) {
         if (imu.consecutiveFailures < 65535U) imu.consecutiveFailures++;
+        if (runtimeImuTimeoutPending) {
+            mpuConnected = false;
+            recoverSharedBusAfterRuntimeImuTimeout();
+            return;
+        }
         if (imu.consecutiveFailures >= 3U) mpuConnected = false;
         return;
     }
@@ -491,6 +599,7 @@ uint32_t imuSampleAgeMs(uint32_t nowUs) {
 }
 
 const char *imuPostureState(uint32_t nowUs) {
+    if (imuMode == IMU_MODE_DISABLED) return "DISABLED";
     if (imu.lastSuccessAtUs == 0 || i2cBusTimedOut
         || imu.consecutiveFailures >= 3U) return "FAULT";
     if (!imuFresh(nowUs) || imu.consecutiveFailures > 0) return "STALE";
@@ -607,6 +716,8 @@ void commitAppliedStand() {
 
 void markServoBoardFault(uint8_t board) {
     if (Wire.getWireTimeoutFlag()) {
+        i2cFaultSource = board == 0
+            ? I2C_FAULT_PCA_0X40 : I2C_FAULT_PCA_0X41;
         i2cBusTimedOut = true;
         Wire.clearWireTimeoutFlag();
     }
@@ -626,6 +737,48 @@ void disableAvailableServoOutputs() {
         }
     }
     servoOutputsArmed = false;
+}
+
+bool revalidateServoHardwareOutputsOff() {
+    // An IMU timeout before ARM is recoverable only after the shared bus and
+    // both actuator controllers have been proven healthy again. Any timeout
+    // in this PCA path remains a reboot-latched actuator safety fault.
+    Wire.clearWireTimeoutFlag();
+    pcaReady[0] = pcaLeft.begin();
+    if (Wire.getWireTimeoutFlag()) {
+        i2cFaultSource = I2C_FAULT_PCA_0X40;
+        i2cBusTimedOut = true;
+        Wire.clearWireTimeoutFlag();
+        pcaReady[0] = false;
+    }
+    pcaReady[1] = pcaRight.begin();
+    if (Wire.getWireTimeoutFlag()) {
+        i2cFaultSource = I2C_FAULT_PCA_0X41;
+        i2cBusTimedOut = true;
+        Wire.clearWireTimeoutFlag();
+        pcaReady[1] = false;
+    }
+    if (pcaReady[0]) {
+        pcaLeft.setPWMFreq(SERVO_FREQ);
+        if (Wire.getWireTimeoutFlag()) {
+            i2cFaultSource = I2C_FAULT_PCA_0X40;
+            i2cBusTimedOut = true;
+            Wire.clearWireTimeoutFlag();
+            pcaReady[0] = false;
+        }
+    }
+    if (pcaReady[1]) {
+        pcaRight.setPWMFreq(SERVO_FREQ);
+        if (Wire.getWireTimeoutFlag()) {
+            i2cFaultSource = I2C_FAULT_PCA_0X41;
+            i2cBusTimedOut = true;
+            Wire.clearWireTimeoutFlag();
+            pcaReady[1] = false;
+        }
+    }
+    servoHardwareReady = pcaReady[0] && pcaReady[1] && !i2cBusTimedOut;
+    disableAvailableServoOutputs();
+    return servoHardwareReady && !i2cBusTimedOut;
 }
 
 // 18개 값을 모두 먼저 검증하여, 오류 프레임이 일부 관절에만 적용되지 않게 한다.
@@ -686,7 +839,7 @@ bool standDefault() {
 // unpowered servo's physical angle, but it avoids an 18-servo simultaneous
 // current/position step and makes startup deterministic.
 bool armStandSlowly() {
-    if (!servoHardwareReady) return false;
+    if (!calibrationLoaded || !servoHardwareReady) return false;
     if (servoOutputsArmed) return true;
 
     uint16_t pwm[2][3][3];
@@ -823,14 +976,22 @@ void serviceSerialTransmit() {
 }
 
 void prepareImuFrame() {
-    if (!handshakeComplete) return;
+    if (!handshakeComplete || imuMode != IMU_MODE_ENABLED) return;
     const uint32_t nowUs = micros();
     if ((uint32_t)(nowUs - imu.lastTxAtUs) < IMU_TX_INTERVAL_US) return;
-    imu.lastTxAtUs = nowUs;
 
-    // latest-only: an unsent record may be replaced; a partial line is atomic.
+    const bool busFault = i2cBusTimedOut;
+    const bool stateChanged = !imu.txStateInitialized
+        || imu.sequence != imu.lastTxSequence
+        || imu.consecutiveFailures != imu.lastTxConsecutiveFailures
+        || busFault != imu.lastTxBusFault;
+    if (!stateChanged) return;
+
+    // Latest-only: send a new sample or changed failure state once. Repeating
+    // the same stale sequence at 25 Hz violates the Pi monotonic contract and
+    // hides useful diagnostics in log spam.
     if (imuTxOffset > 0) return;
-    StaticJsonDocument<192> doc;
+    StaticJsonDocument<224> doc;
     doc["seq"] = imu.sequence;
     doc["millis"] = imu.sampleMillis;
     doc["roll"] = roundf(imu.roll * 100.0f) / 100.0f;
@@ -843,7 +1004,8 @@ void prepareImuFrame() {
     // The MPU6050 and PCA9685 share this bus.  Once Wire reports a timeout,
     // software can no longer prove that either sensing or servo writes are
     // healthy, so expose the reboot-latched hardware fault to the Pi.
-    doc["busFault"] = i2cBusTimedOut;
+    doc["busFault"] = busFault;
+    if (busFault) doc["busFaultSource"] = i2cFaultSourceName();
 
     if (doc.overflowed()) return;
     const size_t measuredLength = measureJson(doc);
@@ -854,14 +1016,20 @@ void prepareImuFrame() {
     imuTx[5 + jsonLength] = '\0';
     imuTxLength = (uint16_t)(jsonLength + 5);
     imuTxOffset = 0;
+    imu.lastTxAtUs = nowUs;
+    imu.lastTxSequence = imu.sequence;
+    imu.lastTxConsecutiveFailures = imu.consecutiveFailures;
+    imu.lastTxBusFault = busFault;
+    imu.txStateInitialized = true;
 }
 
 void prepareSensorFrame(long distanceMm) {
     if (sensorTxLength > 0) return;
 
     const uint32_t nowUs = micros();
-    StaticJsonDocument<512> doc;
-    doc["millis"] = millis();
+    const uint32_t nowMs = millis();
+    StaticJsonDocument<640> doc;
+    doc["millis"] = nowMs;
     JsonObject gyro = doc.createNestedObject("gyro");
     if (imu.lastSuccessAtUs != 0) {
         gyro["gyroX"] = imu.gyroX;
@@ -882,22 +1050,43 @@ void prepareSensorFrame(long distanceMm) {
     gas["level"] = analogRead(GAS);
     gas["unit"] = "adc";
     JsonObject dht11 = doc.createNestedObject("dht11");
-    if (isnan(cachedAirTemp) || isnan(cachedHumidity)) {
+    // RX traffic may prevent a safe DHT read indefinitely. Do not stamp an
+    // old cached environment as fresh on every new SENSOR frame.
+    if (!isfinite(cachedAirTemp) || !isfinite(cachedHumidity)
+        || (uint32_t)(nowMs - lastDhtSuccessAt) > DHT_CACHE_MAX_AGE_MS) {
         dht11["temperature"] = nullptr;
         dht11["humidity"] = nullptr;
+        dht11["sampleAgeMs"] = nullptr;
     } else {
         dht11["temperature"] = cachedAirTemp;
         dht11["humidity"] = cachedHumidity;
+        dht11["sampleAgeMs"] = (uint32_t)(nowMs - lastDhtSuccessAt);
     }
     JsonObject posture = doc.createNestedObject("posture");
-    posture["roll"] = imu.roll;
-    posture["pitch"] = imu.pitch;
+    posture["imuEnabled"] = imuMode == IMU_MODE_ENABLED;
+    if (imuMode == IMU_MODE_DISABLED) {
+        posture["roll"] = nullptr;
+        posture["pitch"] = nullptr;
+    } else {
+        posture["roll"] = imu.roll;
+        posture["pitch"] = imu.pitch;
+    }
     posture["state"] = imuPostureState(nowUs);
-    posture["sampleAgeMs"] = imuSampleAgeMs(nowUs);
-    posture["sequence"] = imu.sequence;
-    posture["sampleRateHz"] = 100.0f;
-    posture["consecutiveFailures"] = imu.consecutiveFailures;
+    if (imuMode == IMU_MODE_DISABLED) {
+        // Disabled is an intentional current state, not a 300-second-old
+        // failed sample. Keep its diagnostics unambiguously fresh/idle.
+        posture["sampleAgeMs"] = 0;
+        posture["sequence"] = 0;
+        posture["sampleRateHz"] = 0;
+        posture["consecutiveFailures"] = 0;
+    } else {
+        posture["sampleAgeMs"] = imuSampleAgeMs(nowUs);
+        posture["sequence"] = imu.sequence;
+        posture["sampleRateHz"] = 100.0f;
+        posture["consecutiveFailures"] = imu.consecutiveFailures;
+    }
     posture["busFault"] = i2cBusTimedOut;
+    if (i2cBusTimedOut) posture["busFaultSource"] = i2cFaultSourceName();
 
     if (doc.overflowed()) return;
     const size_t measuredLength = measureJson(doc);
@@ -932,6 +1121,7 @@ void serviceDht() {
     const float airTemp = dht.readTemperature();
     cachedHumidity = humidity;
     cachedAirTemp = airTemp;
+    if (isfinite(humidity) && isfinite(airTemp)) lastDhtSuccessAt = nowMs;
 }
 
 void startUltrasonicMeasurement() {
@@ -985,6 +1175,29 @@ void serviceSensors() {
     }
 }
 
+void serviceMotionWatchdog() {
+    const uint32_t now = millis();
+    if (handshakeComplete && !failSafeActive
+        && (uint32_t)(now - lastCommandAt) > SERIAL_TIMEOUT_MS) {
+        // Never infer contact or support from elapsed time. A verified neutral
+        // stand may resume from idle, but a non-neutral motion pose remains
+        // latched until an operator performs the documented supported recovery.
+        // Neither path automatically moves to stand or disables servo torque.
+        failSafeActive = true;
+        if (!servoHardwareReady || !servoOutputsArmed) {
+            queueControl("STATUS:SERIAL_TIMEOUT:SERVO_HW_FAILED");
+        } else if (lastAppliedWasNeutralStand) {
+            queueControl("STATUS:SERIAL_TIMEOUT:IDLE_HOLD");
+        } else {
+            const bool persisted = persistMotionTimeoutLatch();
+            queueControl(persisted
+                ? "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCHED"
+                : "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCH_PERSIST_FAILED");
+        }
+    }
+
+}
+
 bool processCommand(const char *json, unsigned long &sequence, const char *&reason) {
     StaticJsonDocument<512> doc;
     DeserializationError error = deserializeJson(doc, json);
@@ -1032,6 +1245,9 @@ bool processCommand(const char *json, unsigned long &sequence, const char *&reas
 }
 
 void processLine(const char *line) {
+    // Check at the complete-line boundary as RX processing may cross the
+    // deadline. A late frame or HELLO must not renew an expired motion lease.
+    serviceMotionWatchdog();
     if (strcmp(line, "CLEAR_MOTION_TIMEOUT_LATCH") == 0) {
         if (!motionLatchStorageReady) {
             queueControl("NACK:CLEAR_MOTION_TIMEOUT_LATCH:STORAGE");
@@ -1055,7 +1271,11 @@ void processLine(const char *line) {
         queueControl("ACK:CLEAR_MOTION_TIMEOUT_LATCH:RESET_REQUIRED");
         return;
     }
-    if (strcmp(line, "HELLO") == 0) {
+    const bool helloImuEnabled = strcmp(line, "HELLO") == 0;
+    const bool helloImuDisabled = strcmp(line, "HELLO:IMU_OFF") == 0;
+    if (helloImuEnabled || helloImuDisabled) {
+        const ImuMode requestedMode = helloImuDisabled
+            ? IMU_MODE_DISABLED : IMU_MODE_ENABLED;
         if (!motionLatchStorageReady) {
             queueControl("NACK:HELLO:MOTION_LATCH_STORAGE");
             return;
@@ -1076,6 +1296,60 @@ void processLine(const char *line) {
             queueControl("NACK:HELLO:SERVO_HW");
             return;
         }
+        if (!calibrationLoaded) {
+            queueControl("NACK:HELLO:CALIBRATION_REQUIRED");
+            return;
+        }
+        // The sensor mode is a boot-session safety decision. Never allow a
+        // client to escape an enabled-mode timeout by downgrading to IMU_OFF,
+        // or to start MPU traffic after outputs have been armed without reset.
+        if (imuMode != IMU_MODE_UNSELECTED && imuMode != requestedMode) {
+            queueControl("NACK:HELLO:IMU_MODE_LOCKED");
+            return;
+        }
+        if (handshakeComplete && !failSafeActive) {
+            // A retry only repeats the response; it is not a motion heartbeat.
+            queueControl(helloImuDisabled ? "ACK:HELLO:IMU_OFF" : "ACK:HELLO");
+            return;
+        }
+        if (imuMode == IMU_MODE_UNSELECTED) {
+            imuMode = requestedMode;
+            if (imuMode == IMU_MODE_ENABLED) {
+                mpuConnected = initializeConnectedImu();
+                if (i2cBusTimedOut) {
+                    queueControl("NACK:HELLO:I2C_TIMEOUT");
+                    return;
+                }
+            }
+        }
+        if (imuMode == IMU_MODE_ENABLED && preArmImuTimeout) {
+            mpuConnected = false;
+            if (!preArmPcaControllersReachableReadOnly()) {
+                queueControl("NACK:HELLO:IMU_WARMING_UP");
+                return;
+            }
+            if (!revalidateServoHardwareOutputsOff()) {
+                queueControl(i2cBusTimedOut
+                    ? "NACK:HELLO:I2C_TIMEOUT"
+                    : "NACK:HELLO:SERVO_HW");
+                return;
+            }
+            preArmImuTimeout = false;
+            imu.lastAttemptAtUs = micros();
+            queueControl("NACK:HELLO:IMU_WARMING_UP");
+            return;
+        }
+        if (imuMode == IMU_MODE_ENABLED && !mpuConnected) {
+            queueControl("NACK:HELLO:IMU_WARMING_UP");
+            return;
+        }
+        if (imuMode == IMU_MODE_ENABLED && !imu.calibrated) {
+            // Calibrate while every servo output is still OFF. This avoids
+            // servo vibration continually resetting the stationary window and
+            // prevents ARM with an uncalibrated attitude estimate.
+            queueControl("NACK:HELLO:IMU_WARMING_UP");
+            return;
+        }
         if (!armStandSlowly()) {
             queueControl("NACK:HELLO:ARM_FAILED");
             return;
@@ -1084,7 +1358,7 @@ void processLine(const char *line) {
         lastCommandAt = millis();
         lastSensorAt = millis();
         failSafeActive = false;
-        queueControl("ACK:HELLO");
+        queueControl(helloImuDisabled ? "ACK:HELLO:IMU_OFF" : "ACK:HELLO");
         return;
     }
     if (strcmp(line, "PING") == 0) { queueControl("ACK:PING"); return; }
@@ -1105,7 +1379,9 @@ void serviceSerialReceive() {
     while (Serial.available() > 0 && controlTxCount < CONTROL_TX_DEPTH
            && !frameTxBusy()) {
         const char c = (char)Serial.read();
-        if (c == '\n') {
+        // Accept LF (Pi protocol), CR (arduino-cli monitor), and CRLF.
+        // With CRLF the second delimiter sees an empty buffer and is ignored.
+        if (c == '\n' || c == '\r') {
             if (discardInputUntilNewline) {
                 discardInputUntilNewline = false;
                 inputLength = 0;
@@ -1116,7 +1392,7 @@ void serviceSerialReceive() {
                 processLine(inputBuffer);
                 inputLength = 0;
             }
-        } else if (c != '\r') {
+        } else {
             if (discardInputUntilNewline) continue;
             if (inputLength >= MAX_FRAME_LEN) {
                 inputLength = 0;
@@ -1135,7 +1411,6 @@ void setup() {
     Wire.setWireTimeout(I2C_WIRE_TIMEOUT_US, true);
     I2Cdev::readTimeout = I2CDEV_READ_TIMEOUT_MS;
     dht.begin();
-    mpuConnected = initializeConnectedImu();
 
     pinMode(TRIG, OUTPUT);
     pinMode(ECHO, INPUT);
@@ -1150,10 +1425,19 @@ void setup() {
     servoHardwareReady = pcaReady[0] && pcaReady[1];
     disableAvailableServoOutputs();
     if (Wire.getWireTimeoutFlag()) {
+        if (!pcaReady[0] && !pcaReady[1]) {
+            i2cFaultSource = I2C_FAULT_PCA_BOTH;
+        } else if (!pcaReady[0]) {
+            i2cFaultSource = I2C_FAULT_PCA_0X40;
+        } else if (!pcaReady[1]) {
+            i2cFaultSource = I2C_FAULT_PCA_0X41;
+        } else {
+            i2cFaultSource = I2C_FAULT_OTHER;
+        }
         i2cBusTimedOut = true;
         Wire.clearWireTimeoutFlag();
     }
-    const bool calibrationLoaded = loadStoredCalibration();
+    calibrationLoaded = loadStoredCalibration();
     motionLatchStorageReady = motionLatchRegionSeparated();
     persistentMotionTimeoutLatched = !motionLatchStorageReady
         || loadPersistentMotionLatch();
@@ -1166,46 +1450,36 @@ void setup() {
 
     Serial.println(calibrationLoaded
         ? "CALIBRATION:EEPROM_LOADED"
-        : "CALIBRATION:COMPILED_DEFAULTS");
+        : "CALIBRATION:REQUIRED:OUTPUTS_OFF");
     if (!pcaReady[0]) Serial.println("SERVO_HW:PCA9685_0X40_FAILED");
     if (!pcaReady[1]) Serial.println("SERVO_HW:PCA9685_0X41_FAILED");
-    Serial.println(servoHardwareReady
-        ? "ARES_READY:OUTPUTS_OFF:HELLO_TO_ARM"
-        : "ARES_NOT_READY:SERVO_HW");
+    Serial.println(!servoHardwareReady ? "ARES_NOT_READY:SERVO_HW"
+        : !calibrationLoaded ? "ARES_NOT_READY:CALIBRATION_REQUIRED"
+        : "ARES_READY:OUTPUTS_OFF:HELLO_TO_ARM");
     if (!motionLatchStorageReady) {
         Serial.println("SAFETY_LOCKOUT:MOTION_LATCH_STORAGE");
     } else if (persistentMotionTimeoutLatched) {
         Serial.println("SAFETY_LOCKOUT:MOTION_TIMEOUT_LATCHED:OUTPUTS_OFF");
     }
-    Serial.print("IMU:WHO_AM_I=0x");
-    Serial.println(imuIdentity, HEX);
-    Serial.println(mpuConnected ? "IMU:CONFIG_VERIFIED" : "SENSOR_WARN:IMU_INIT_FAILED");
+    // Do not touch address 0x68 before the host explicitly selects HELLO or
+    // HELLO:IMU_OFF. This lets an intentionally disabled, unstable IMU remain
+    // isolated while PCA9685 bus failures continue to fail closed.
+    Serial.println("IMU:DEFERRED:HELLO_SELECTS_MODE");
 }
 
 void loop() {
+    serviceMotionWatchdog();
     serviceSerialReceive();
 
     const unsigned long now = millis();
     if (!handshakeComplete && now - lastCommandAt > HANDSHAKE_TIMEOUT_MS) {
         lastCommandAt = now;
-        queueControl("ARES_READY");
-    }
-    if (handshakeComplete && !failSafeActive
-        && now - lastCommandAt > SERIAL_TIMEOUT_MS) {
-        // Never infer contact or support from elapsed time. A verified neutral
-        // stand may resume from idle, but a non-neutral motion pose remains
-        // latched until an operator performs the documented supported recovery.
-        // Neither path automatically moves to stand or disables servo torque.
-        failSafeActive = true;
-        if (!servoHardwareReady || !servoOutputsArmed) {
-            queueControl("STATUS:SERIAL_TIMEOUT:SERVO_HW_FAILED");
-        } else if (lastAppliedWasNeutralStand) {
-            queueControl("STATUS:SERIAL_TIMEOUT:IDLE_HOLD");
+        if (i2cBusTimedOut) {
+            queueControl("ARES_NOT_READY:I2C_TIMEOUT");
+        } else if (!servoHardwareReady) {
+            queueControl("ARES_NOT_READY:SERVO_HW");
         } else {
-            const bool persisted = persistMotionTimeoutLatch();
-            queueControl(persisted
-                ? "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCHED"
-                : "STATUS:SERIAL_TIMEOUT:MOTION_HOLD_LATCH_PERSIST_FAILED");
+            queueControl("ARES_READY");
         }
     }
 

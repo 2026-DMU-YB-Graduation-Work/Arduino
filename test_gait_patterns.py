@@ -29,14 +29,14 @@ class GaitTableTest(unittest.TestCase):
                 body = re.search(rf'{mode}_COMMANDS.*?= \{{(.*?)\n\}};', source, re.S).group(1)
                 rows = [[int(v) for v in re.findall(r'-?\d+', row)]
                         for row in re.findall(r'\{([^{}]+)\}', body)]
-                self.assertEqual(len(rows), 2 * count)
+                self.assertEqual(len(rows), 3 * count)
                 previous = [0, -395, 351] * 3 + [0, 395, -351] * 3
-                for frame in range(3 * count):
+                for frame in range(4 * count):
                     positions, angles = planner.next_frame(-1.0)
                     commands = to_servo_commands(angles)
                     self.assertIsNotNone(commands)
                     actual = [round(v * 10) for leg in commands for v in leg]
-                    index = frame if frame < 2 * count else count + frame % count
+                    index = frame if frame < 3 * count else 2 * count + frame % count
                     self.assertEqual(actual, rows[index])
                     airborne = sum(p[2] > neutral_foot(i)[2] + 1e-6
                                    for i, p in enumerate(positions))

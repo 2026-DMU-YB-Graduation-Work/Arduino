@@ -2,17 +2,15 @@
 Arduino Control
 ```
 React (WASD 입력)
-    │ WebSocket
+    │ REST/JWT 명령 (상태 수신은 STOMP)
     ▼
 Spring 백엔드
     │ MQTT
     ▼
 라즈베리파이
-    ├── ik.py          (역기구학 계산 → 18개 관절각 → JSON)
+    ├── IK.py          (역기구학 계산 → 18개 관절각)
     ├── gait.py        (보행패턴 시퀀서)
-    ├── mqtt_bridge.py (MQTT 수신 → 명령 해석)
-    ├── sensor.py      (센서 읽기 → MQTT publish)
-    └── flask_stream.py (카메라 스트리밍 → React)
+    └── app.py         (MQTT 명령·결과, Arduino 센서 수신, 원본 영상)
          │ Serial (JSON)
          ▼
 아두이노 (Mega)
@@ -73,6 +71,10 @@ direction  = LEFT {+1,+1,+1}, RIGHT {+1,+1,+1}
 `main.ino`는 수락한 프레임에 `ACK:FRAME:<seq>`, 거부한 프레임에
 `NACK:FRAME:<seq>:<reason>`을 반환한다.
 
+동작 watchdog은 수신 버퍼를 처리하기 전과 각 완성 명령을 적용하기 직전에 검사한다.
+따라서 제한시간이 지난 뒤 들어온 프레임이나 HELLO로 비중립 timeout 잠금을 우회할 수
+없다. 이미 성공한 동일 모드 HELLO는 ACK만 재전송하고 마지막 동작 시각은 갱신하지 않는다.
+
 ## MPU6050 자세 추정과 시리얼 우선순위
 
 `main.ino`는 MPU6050의 가속도·자이로 14바이트를 `micros()` 기준 100 Hz로 읽는다.
@@ -91,8 +93,9 @@ direction  = LEFT {+1,+1,+1}, RIGHT {+1,+1,+1}
 IMU:{"seq":42,"millis":1234,"roll":1.25,"pitch":-2.5,"valid":true,"calibrated":true,"sampleAgeMs":3,"consecutiveFailures":0}
 ```
 
-IMU 송신은 오래된 값이 쌓이는 큐가 아니라 최신값 한 개만 유지한다. 이미 한 행을 보내기
-시작했다면 행이 섞이지 않게 끝까지 전송하지만, 다음 행 경계에서는 관절 프레임
+IMU 송신은 오래된 값이 쌓이는 큐가 아니라 최신값 한 개만 유지한다. 새 sample sequence,
+failure count 또는 bus fault 상태가 바뀔 때만 전송하며 동일한 stale sequence를 25 Hz로
+반복하지 않는다. 이미 한 행을 보내기 시작했다면 행이 섞이지 않게 끝까지 전송하지만, 다음 행 경계에서는 관절 프레임
 `ACK/NACK`를 IMU와 `SENSOR`보다 먼저 전송한다. Raspberry Pi는 개행 전까지 부분 수신
 바이트를 보관하므로 USB read timeout이 행 중간에 발생해도 ACK를 두 행으로 오인하지 않는다.
 Pi의 5초 수신 watchdog은 임의 바이트가 아니라 형식이 유효한 완성 `ACK/IMU/SENSOR`
@@ -115,36 +118,88 @@ Pi의 5초 수신 watchdog은 임의 바이트가 아니라 형식이 유효한 
 }
 ```
 
-`state`는 `ACTIVE`, `CALIBRATING`, `STALE`, `FAULT` 중 하나다. DHT11의 실제 읽기는
+`state`는 `DISABLED`, `ACTIVE`, `CALIBRATING`, `STALE`, `FAULT` 중 하나다. IMU를
+명시적으로 끈 세션은 `imuEnabled:false`, null Roll/Pitch, `sampleAgeMs:0`,
+`sequence:0`, `sampleRateHz:0`, `consecutiveFailures:0`을 전송한다. 이는 오래된 IMU
+측정값이 아니라 현재 적용 중인 비활성 상태이며 `busFault`는 실제 공유 버스 latch 값을
+계속 전달한다. latch가 발생하면 `busFaultSource`는 읽기 전용 재검증에 실패한
+`PCA_0X40`, `PCA_0X41`, `PCA_BOTH` 또는 기타 PCA transaction의 `OTHER`를 제공한다.
+DHT11의 실제 읽기는
 약 20 ms 동안 CPU를 점유하므로 MPU와 분리했다. 수락한 관절 frame의 ACK를 UART에
 넘긴 뒤 최대 100 ms인 일회성 안전창 또는 통신 timeout HOLD의 250 ms quiet 구간에서만
 2초 주기로 갱신하며, 그 외에는 마지막 DHT 값을 `SENSOR`에 사용한다. 새 RX 바이트가
 도착하면 이전 ACK 안전창은 즉시 폐기한다.
 
-AVR Wire에는 5 ms 하드 timeout과 TWI reset을 적용한다. MPU와 PCA9685가 같은 I2C
-버스를 사용하므로 Wire timeout이 한 번이라도 발생하면 오류를 latch하고 새 관절 프레임을
-`NACK:FRAME:<seq>:I2C_TIMEOUT`으로 거부한다. 이후 정상 MPU 읽기만으로 자동 재가동하지
-않으며 `HELLO`도 `NACK:HELLO:I2C_TIMEOUT`으로 거부한다. 배선과 전원을 점검한 뒤 Mega를
-재시작해야 다시 ARM할 수 있다. 일반 MPU short-read는 자세 데이터만 무효화하고 3회 연속
-실패 시 `FAULT`로 전환하며, I2C 호출 자체는 timeout 안에 반환한다.
+안전창 부족으로 마지막 DHT 읽기가 5초를 넘기거나 읽기 결과가 유효하지 않으면
+`dht11.temperature`, `dht11.humidity`, `dht11.sampleAgeMs`는 모두 `null`로 보낸다. 가스 ADC는 각
+`SENSOR` 프레임 생성 때 계속 읽는다. 동작 중에도 오래된 온습도를 새 값처럼
+반복하지 않으며, 이 경우 대시보드는 온습도 결측·탐지 환경점수 평가 대기로 처리한다.
+새 유효 DHT 읽기가 성공하면 수치 전송을 재개한다. `dht11.sampleAgeMs`는 프레임 생성
+시각에서 마지막 유효 DHT 읽기 시작 시각을 뺀 밀리초(0~5000)이며, 첫 읽기 전에는 null이다.
+읽기 실패는 마지막 성공 시각을 갱신하지 않는다. MQTT `timestamp`는 Pi의 프레임
+수신 시각이며 개별 DHT 측정 시각은 아니다. 이 나이에는 이후 UART 전송 지연은 포함되지 않는다.
+정밀한 위치별 환경 분석에는 개별 센서 측정 시각과 실제 센서 응답 특성 확인이 필요하다.
+
+AVR Wire에는 5 ms 하드 timeout과 TWI reset을 적용한다. PCA9685 transaction timeout이나
+IMU timeout 뒤 두 PCA9685 중 하나라도 읽기 전용 MODE1 probe에 응답하지 않으면 공유 버스
+오류를 latch하고 새 관절 frame을 `NACK:FRAME:<seq>:I2C_TIMEOUT`으로 거부한다. 이 latch는
+Mega를 재시작해야 해제된다. 반면 일시적인 IMU timeout 뒤 두 PCA9685가 모두 응답하면
+actuator 설정이나 PWM을 바꾸지 않고 IMU만 정상 backoff 뒤 재초기화한다. 일반 MPU
+short-read는 자세 데이터만 무효화하고 3회 연속 실패 시 재초기화하며, 모든 I2C 호출은
+timeout 안에 반환한다.
+
+MPU 초기화와 읽기는 부팅 즉시 수행하지 않고 첫 handshake가 센서 모드를 선택할 때까지
+미룬다. 기존 `HELLO`는 IMU 사용 세션을 선택하고 성공 시 기존과 동일한 `ACK:HELLO`를
+반환한다. `HELLO:IMU_OFF`는 해당 부팅 세션에서 MPU 초기화·읽기·`IMU:` 고속 송신을
+모두 생략하고 정확히 `ACK:HELLO:IMU_OFF`를 반환한다. 선택된 모드는 ARM 뒤는 물론
+handshake 도중 I2C timeout이 발생한 뒤에도 바꿀 수 없으며, 다른 모드 요청은
+`NACK:HELLO:IMU_MODE_LOCKED`로 거부한다. 모드를 바꾸려면 출력과 몸체를 안전하게 한 뒤
+Mega를 재시작해야 한다.
+
+서보가 아직 ARM되지 않은 IMU 사용 handshake에서 발생한 최초 Wire timeout은
+`IMU_WARMING_UP`으로 취급한다. TWI reset 뒤 두 PCA9685의 MODE1이 다시 읽힐 때까지
+출력 OFF와 ARM 거부를 유지한다. 두 보드가 응답한 뒤 다시 초기화하고 모든 출력을 OFF로
+재확인한 경우에만 IMU 초기화를 재시도한다. Pi는 최대 handshake 제한시간 동안 같은
+`HELLO`를 반복한다. 읽기 복구 뒤 PCA 재검증 timeout/실패는 `I2C_TIMEOUT`/`SERVO_HW`로
+잠긴다. ARM 이후의 IMU timeout은 두 PCA9685의 MODE1을 읽기 전용으로 확인한다. 둘 다
+응답하면 `busFault:false`를 유지한 채 IMU만 재시도하고, 하나라도 응답하지 않으면 전체
+bus fault로 latch한다. 따라서 센서 한 번의 지연은 actuator를 막지 않지만 실제 공유 버스나
+PCA 접근 실패는 계속 fail-closed로 처리한다.
+
+`IMU_OFF`는 PCA9685나 공유 버스 오류를 무시하는 옵션이 아니다. 이 모드에서도 두
+PCA9685의 초기화·순차 ARM·모든 frame 쓰기를 동일하게 검사하며, PCA transaction에서
+발생한 Wire timeout은 계속 `I2C_TIMEOUT`으로 latch되어 새 동작을 차단한다. Pi 자세
+보정도 함께 꺼야 하며, 이는 IMU 없이 기존 open-loop 보행만 명시적으로 선택하는
+degraded 운용 모드다.
 
 `main/ImuDevice.h`는 주소 `0x68`의 WHO_AM_I를 직접 읽어 `0x68`(MPU6050)과
 `0x70`(MPU6500 식별값)을 구분한다. 보드 인쇄명이나 주소 응답만으로 칩을 확정하지
 않는다. 두 종류 모두 ±2 g/±250 dps와 100 Hz로 설정하고 쓰기 결과를 다시 읽어
 검증한다. `0x70`에서는 별도 ACCEL_CONFIG2 필터도 설정한다. 알 수 없는 식별값,
 짧은 읽기, 쓰기 실패, readback 불일치는 초기화 실패이며 자세 추정에 사용하지 않는다.
+자이로 bias는 서보 출력이 아직 OFF인 handshake 단계에서 100 Hz, 200개 연속 정지
+sample로 계산한다. 미보정 bias 자체가 기존 5 deg/s 조건을 넘어서 영구적으로
+`CALIBRATING`에 머무르지 않도록 정지 상한은 축별 10 deg/s로 두며, 가속도 크기도
+0.8~1.2 g 범위여야 한다. 보정이 끝나기 전에는 `IMU_WARMING_UP`으로 ARM을 거부한다.
 근거: [MPU6500 register map](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6500-Register-Map2.pdf),
 [MPU6050 register map](https://invensense.tdk.com/wp-content/uploads/2015/02/MPU-6000-Register-Map1.pdf).
 
 업로드 시 `main.ino`와 `ImuDevice.h`를 같은 스케치 폴더에 둔다. 먼저 Pi 앱과 서보
-구동 전원을 끄고 로직 전원만 공급해 시리얼 115200에서 `IMU:WHO_AM_I=0x70` 및
-`IMU:CONFIG_VERIFIED`를 확인한다. 설정 검증은 실제 측정 정확도나 바닥 자립을
+구동 전원을 끄고 로직 전원만 공급해 시리얼 115200에서
+`IMU:DEFERRED:HELLO_SELECTS_MODE`를 확인한다. IMU 사용 handshake 뒤 유효한 `IMU:`
+JSON과 calibration 상태를 확인한다. 설정 검증은 실제 측정 정확도나 바닥 자립을
 보장하지 않는다. 정지 상태의 중력 크기, 자이로 바이어스 수렴, 기울임 부호와
 센서 분리 시 FAULT를 받침대에서 별도로 확인하고 Pi 자세 보정은 그 전까지 끈다.
 기존 Pi/Arduino 안전 잠금 해제 절차는 변경하지 않는다.
 
-전원 직후 `main.ino`는 모든 PCA9685 출력을 끈 상태로 유지한다. `HELLO`는 명시적
-ARM 경계이며, 받침대 위에서 두 보드와 calibration이 유효할 때만 좌우 다리를 번갈아
+전원 직후 `main.ino`는 모든 PCA9685 출력을 끈 상태로 유지한다. 부팅 시
+EEPROM 버전·checksum·18개 trim 범위를 검증한다. 저장된 보정이 없거나
+손상되었으면 기본 trim으로 운용하지 않고 `NACK:HELLO:CALIBRATION_REQUIRED`로 거부한다.
+`HELLO:IMU_OFF`도 동일하며 직접 ARM 함수에 진입해도 출력을 활성화하지 않는다.
+이 경우 받침대에서 독립 `ARES.ino`의 `C` 보정 및 `V` 저장 절차를 먼저 수행하고
+운용 스케치를 다시 시작한다. 기존 버전 4 EEPROM 형식은 유지한다. 저장된 trim이 있다는
+것만으로 서보별 PWM 범위·실물 자세·접지가 검증되었다는 뜻은 아니다.
+`HELLO`는 명시적 ARM 경계이며, 받침대 위에서 두 보드와 calibration이 유효할 때만 좌우 다리를 번갈아
 한 관절씩 중립 기립 PWM으로 활성화한 뒤 `ACK:HELLO`를 반환한다. 18개 채널을 동시에
 켜지 않지만 위치 피드백이 없는 hobby servo의 무전원 각도를 알 수는 없으므로 최초 ARM은
 반드시 받침대 위에서 수행한다. ARM 실패는 `NACK:HELLO:ARM_FAILED`, ARM 전 frame은
@@ -276,15 +331,18 @@ Swing 발은 수평 최소-jer크 이동과 수직 C2 연속 아치를 동시에
 
 받침대 위에서 `2 → K → N` 또는 `3 → K → N`으로 프레임별 방향·간섭을 확인한다.
 이후 `W`로 진입 구간과 정상 한 주기를 시험하고 `G`로 연속 실행한다. `1`로 Tripod에
-돌아갈 수 있다. 실행 중에는 기존과 같이 `X`와 `O`만 처리하며 다른 입력은 버린다.
-패턴을 바꾸려면 먼저 `X`로 정지한 뒤 선택한다. 선택 자체는 서보를 움직이지 않으며,
+돌아갈 수 있다. 실행 중에는 `X`, `O`, `1/2/3`을 처리하며 다른 입력은 버린다.
+실행 중 패턴 선택은 현재 PWM을 유지한 채 시험을 중단하고 보행 준비를 해제한다.
+선택 자체는 서보를 움직이지 않으며,
 `K` 또는 `W/G` 내부의 저속 기립 성공 후 새 패턴을 시작한다. `X`는 자세 유지이고
 시리얼 단절을 자동 감지하는 heartbeat는 이 수동 시험 스케치에 없으므로 유인 시험에만 사용한다.
 
 `ARES/additional_gaits.h`는 기존 Pi 플래너/IK의 SAFE 설정, 자세 보정 OFF,
 카메라 전진(-X)으로 생성한다. 위상마다 18프레임, 프레임마다 80 ms이며 Ripple 정상
-주기는 4.32초, Wave는 8.64초다. 최초 한 주기로 중립에서 진입한 뒤 두 번째 주기를
-반복한다. 생성된 두 테이블도 저장 trim 검사와 프레임별 관절/PWM 범위 검사를 거친다.
+주기는 4.32초, Wave는 8.64초다. 최초 두 주기로 중립에서 진입한 뒤 세 번째 주기를
+반복한다. 지지발이 서로 다른 양만큼 바닥을 끌지 않게 초기 진입도 공통 변위를 사용한다.
+Ripple은 162프레임, Wave는 324프레임이며 16비트 인덱스를 사용한다.
+생성된 두 테이블도 저장 trim 검사와 프레임별 관절/PWM 범위 검사를 거친다.
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 Arduino/tools/generate_gait_tables.py
@@ -317,5 +375,9 @@ arduino-cli compile --fqbn arduino:avr:mega Arduino/ARES
    유지되어야 한다. 몸체를 받치고 Pi를 중지한 뒤 현장 clear 명령과 Mega 재부팅을
    수행해야만 다시 ARM할 수 있다.
 5. frame ACK와 command-result `APPLIED/FAILED`가 관제 화면까지 도달하는지 확인한다.
-6. 무부하 10분 시험에 brownout, I2C 오류, stall/과열, 기계 간섭이 없어야 바닥 저속
+6. `HELLO:IMU_OFF` 시험에서는 MPU `WHO_AM_I`/motion read와 `IMU:` 행이 없고,
+   `SENSOR.posture`가 `imuEnabled:false`, `state:DISABLED`, 0인 age/rate/failure 진단을
+   내는지 확인한다. 이 상태에서도 PCA의 SDA-low를 주입하면 `I2C_TIMEOUT`으로 잠기고
+   새 frame이 거부되어야 한다. 같은 부팅에서 `HELLO`로 전환할 수 없어야 한다.
+7. 무부하 10분 시험에 brownout, I2C 오류, stall/과열, 기계 간섭이 없어야 바닥 저속
    시험으로 진행한다.
