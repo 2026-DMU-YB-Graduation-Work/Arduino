@@ -49,6 +49,10 @@ bool calibrationLoaded;
 bool lastAppliedWasNeutralStand, persistentMotionTimeoutLatched;
 bool motionLatchStorageReady, motionLatchClearPendingReset, i2cBusTimedOut;
 bool preArmImuTimeout, mpuConnected, dhtAfterAcceptedFrame;
+constexpr int MAX_FRAME_LEN = 255;
+bool lastAcceptedFrameValid, replayedAcceptedFrame;
+unsigned long lastAcceptedFrameSequence;
+char lastAcceptedFrame[MAX_FRAME_LEN + 1] = {};
 enum ImuMode { IMU_MODE_UNSELECTED, IMU_MODE_ENABLED, IMU_MODE_DISABLED };
 ImuMode imuMode;
 struct { bool calibrated; uint32_t lastAttemptAtUs; } imu;
@@ -72,7 +76,7 @@ bool queueFrameResult(bool accepted, unsigned long, const char *reason) {
         gate = command[command.index("    if (i2cBusTimedOut)"):
                        command.index('    if (!doc["L"]')]
         source += function(firmware, "void serviceMotionWatchdog()")
-        source += "\nbool processCommand(const char *, unsigned long &, const char *&reason) {\n"
+        source += "\nbool processCommand(const char *json, unsigned long &sequence, const char *&reason) {\n"
         source += gate
         source += "++applied; lastCommandAt = millis(); failSafeActive = false; return true; }\n"
         source += function(firmware, "void processLine(")
@@ -86,6 +90,8 @@ void reset(uint32_t last = 100) {
     motionLatchClearPendingReset = i2cBusTimedOut = preArmImuTimeout = false;
     lastAppliedWasNeutralStand = false;
     imuMode = IMU_MODE_DISABLED;
+    lastAcceptedFrameValid = replayedAcceptedFrame = false;
+    lastAcceptedFrameSequence = 0; lastAcceptedFrame[0] = '\0';
     applied = persisted = armCalls = 0; messages.clear();
 }
 int main() {

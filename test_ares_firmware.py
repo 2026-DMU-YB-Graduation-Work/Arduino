@@ -464,6 +464,40 @@ class MainSerialFailSafeContractTest(unittest.TestCase):
         self.assertNotIn("failSafeActive", ping.group(1))
         self.assertNotIn("commitApplied", ping.group(1))
 
+    def test_exact_frame_replay_only_repeats_ack(self):
+        command = MAIN_SOURCE.split("bool processCommand", 1)[1].split(
+            "void processLine", 1
+        )[0]
+        process_line = MAIN_SOURCE.split("void processLine", 1)[1].split(
+            "void serviceSerialReceive", 1
+        )[0]
+        replay = command.split("lastAcceptedFrameValid", 1)[1].split(
+            'if (!doc["L"]', 1
+        )[0]
+
+        self.assertIn("sequence == lastAcceptedFrameSequence", replay)
+        self.assertIn("strcmp(json, lastAcceptedFrame) == 0", replay)
+        self.assertIn("replayedAcceptedFrame = true", replay)
+        self.assertIn('reason = "SEQUENCE_REUSE"', replay)
+        self.assertNotIn("setAllServos", replay)
+        self.assertNotIn("lastCommandAt", replay)
+        self.assertIn("accepted && !replayedAcceptedFrame", process_line)
+        self.assertLess(
+            process_line.index("lastAcceptedFrameSequence = sequence"),
+            process_line.index("queueFrameResult"),
+        )
+
+    def test_frame_checksum_is_verified_before_shape_and_pwm(self):
+        command = MAIN_SOURCE.split("bool processCommand", 1)[1].split(
+            "void processLine", 1
+        )[0]
+        self.assertIn('strstr(json, ",\\\"crc\\\":")', command)
+        self.assertIn('reason = "CHECKSUM"', command)
+        self.assertLess(command.index('reason = "CHECKSUM"'),
+                        command.index('doc["L"]'))
+        self.assertLess(command.index('reason = "CHECKSUM"'),
+                        command.index("setAllServos"))
+
 
 if __name__ == "__main__":
     unittest.main()

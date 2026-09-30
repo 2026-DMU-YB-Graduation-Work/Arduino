@@ -38,7 +38,12 @@ Adafruit_PWMServoDriver pcaRight(0x41);
 #define DHT_QUIET_WINDOW_MS 250UL
 #define DHT_ACK_WINDOW_MAX_MS 100UL
 #define DHT_CACHE_MAX_AGE_MS 5000UL
+#define SERIAL_RX_GAP_TIMEOUT_MS 30UL
 #define MAX_FRAME_LEN 255
+// Must be set for the sketch AND HardwareSerial.cpp via the build command.
+// A sketch-only #define changes object layout without changing the core ISR.
+static_assert(SERIAL_RX_BUFFER_SIZE == 256,
+              "Build with compiler.cpp.extra_flags=-DSERIAL_RX_BUFFER_SIZE=256; see Arduino/build-main.sh");
 #define SENSOR_TX_SIZE 640
 #define IMU_TX_SIZE 224
 #define CONTROL_TX_SIZE 96
@@ -241,6 +246,7 @@ bool loadStoredCalibration() {
 
 char inputBuffer[MAX_FRAME_LEN + 1];
 uint16_t inputLength = 0;
+uint32_t lastSerialByteAt = 0;
 bool discardInputUntilNewline = false;
 char controlTx[CONTROL_TX_DEPTH][CONTROL_TX_SIZE];
 uint16_t controlTxLength[CONTROL_TX_DEPTH] = {0};
@@ -285,6 +291,22 @@ float lastAppliedCommand[2][3][3] = {};
 bool lastAppliedCommandValid = false;
 bool lastAppliedWasNeutralStand = false;
 uint32_t lastAppliedAtMs = 0;
+// Keep the exact last accepted wire record. If its ACK is lost, the Pi may
+// resend it once with the same sequence. An exact replay only repeats the ACK:
+// it must not write PWM again or renew the motion watchdog lease.
+bool lastAcceptedFrameValid = false;
+unsigned long lastAcceptedFrameSequence = 0;
+char lastAcceptedFrame[MAX_FRAME_LEN + 1] = {};
+bool replayedAcceptedFrame = false;
+
+uint32_t frameChecksum(const char *begin, const char *end) {
+    uint32_t value = 2166136261UL;
+    while (begin < end) {
+        value ^= (uint8_t)*begin++;
+        value *= 16777619UL;
+    }
+    return value;
+}
 
 const char *i2cFaultSourceName() {
     switch (i2cFaultSource) {
@@ -1199,16 +1221,30 @@ void serviceMotionWatchdog() {
 }
 
 bool processCommand(const char *json, unsigned long &sequence, const char *&reason) {
+    replayedAcceptedFrame = false;
     StaticJsonDocument<512> doc;
     DeserializationError error = deserializeJson(doc, json);
     if (error) { reason = "BAD_JSON"; return false; }
     if (!doc["seq"].is<unsigned long>()) { reason = "NO_SEQ"; return false; }
     sequence = doc["seq"].as<unsigned long>();
+    const char *crcMarker = strstr(json, ",\"crc\":");
+    if (crcMarker == NULL || !doc["crc"].is<unsigned long>()
+        || doc["crc"].as<unsigned long>() != frameChecksum(json, crcMarker)) {
+        reason = "CHECKSUM"; return false;
+    }
     if (i2cBusTimedOut) { reason = "I2C_TIMEOUT"; return false; }
     if (failSafeActive && !lastAppliedWasNeutralStand) {
         reason = "SERIAL_TIMEOUT_LATCHED"; return false;
     }
     if (!servoOutputsArmed) { reason = "NOT_ARMED"; return false; }
+    if (lastAcceptedFrameValid && sequence == lastAcceptedFrameSequence) {
+        if (strcmp(json, lastAcceptedFrame) == 0) {
+            replayedAcceptedFrame = true;
+            return true;
+        }
+        reason = "SEQUENCE_REUSE";
+        return false;
+    }
     if (!doc["L"].is<JsonArray>() || !doc["R"].is<JsonArray>()
         || doc["L"].size() != 3 || doc["R"].size() != 3) {
         reason = "BAD_SHAPE"; return false;
@@ -1367,8 +1403,14 @@ void processLine(const char *line) {
     unsigned long sequence = 0;
     const char *reason = NULL;
     bool accepted = processCommand(line, sequence, reason);
+    if (accepted && !replayedAcceptedFrame) {
+        lastAcceptedFrameValid = true;
+        lastAcceptedFrameSequence = sequence;
+        strncpy(lastAcceptedFrame, line, MAX_FRAME_LEN);
+        lastAcceptedFrame[MAX_FRAME_LEN] = '\0';
+    }
     const bool responseQueued = queueFrameResult(accepted, sequence, reason);
-    dhtAfterAcceptedFrame = accepted && responseQueued
+    dhtAfterAcceptedFrame = accepted && !replayedAcceptedFrame && responseQueued
         && millis() - lastDhtAt >= SENSOR_INTERVAL_MS;
     if (dhtAfterAcceptedFrame) dhtAfterAcceptedFrameAt = millis();
 }
@@ -1379,6 +1421,7 @@ void serviceSerialReceive() {
     while (Serial.available() > 0 && controlTxCount < CONTROL_TX_DEPTH
            && !frameTxBusy()) {
         const char c = (char)Serial.read();
+        lastSerialByteAt = millis();
         // Accept LF (Pi protocol), CR (arduino-cli monitor), and CRLF.
         // With CRLF the second delimiter sees an empty buffer and is ignored.
         if (c == '\n' || c == '\r') {
@@ -1403,6 +1446,24 @@ void serviceSerialReceive() {
             }
         }
     }
+}
+
+
+// Keep the UART draining while a command is arriving. A gap timeout releases
+// sensor work after a truncated line; discard its tail through the delimiter
+// rather than accidentally treating a suffix as a new command. This timer
+// never renews the motion watchdog.
+bool serviceSerialPriority() {
+    serviceSerialReceive();
+    serviceSerialTransmit();
+    serviceSerialReceive();
+    if (inputLength > 0
+        && (uint32_t)(millis() - lastSerialByteAt) >= SERIAL_RX_GAP_TIMEOUT_MS) {
+        inputLength = 0;
+        discardInputUntilNewline = true;
+    }
+    return inputLength > 0 || Serial.available() > 0
+        || frameTxBusy() || controlTxBusy();
 }
 
 void setup() {
@@ -1483,11 +1544,15 @@ void loop() {
         }
     }
 
-    // Move pending ACK/NACK bytes into the UART before any sensor I/O.
-    serviceSerialTransmit();
+    // Recheck between sensor tasks: bytes can arrive during any one of them.
+    // Do not start another blocking I2C/JSON/DHT task in a partial command.
+    if (serviceSerialPriority()) return;
     serviceImu();
+    if (serviceSerialPriority()) return;
     prepareImuFrame();
+    if (serviceSerialPriority()) return;
     serviceSensors();
+    if (serviceSerialPriority()) return;
     serviceDht();
     serviceSerialTransmit();
 }

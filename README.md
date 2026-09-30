@@ -70,6 +70,14 @@ direction  = LEFT {+1,+1,+1}, RIGHT {+1,+1,+1}
 
 `main.ino`는 수락한 프레임에 `ACK:FRAME:<seq>`, 거부한 프레임에
 `NACK:FRAME:<seq>:<reason>`을 반환한다.
+모든 Pi 프레임은 마지막 `crc` 필드 앞까지의 ASCII 바이트에 대한 FNV-1a 32비트
+체크섬을 포함한다. `main.ino`는 배열과 숫자를 사용하거나 PWM을 쓰기 전에 이를
+검증하며 누락·불일치는 `NACK:FRAME:<seq>:CHECKSUM`으로 거부한다.
+마지막으로 수락한 프레임과 바이트 단위로 동일한 `seq` 재전송은 ACK 유실 복구로
+간주한다. 이때 PWM을 다시 쓰거나 motion watchdog 시간을 갱신하지 않고 ACK만 다시
+보낸다. 같은 `seq`에 다른 내용이 들어오면 `NACK:FRAME:<seq>:SEQUENCE_REUSE`로
+거부한다. Pi는 `ACK_TIMEOUT`, `BAD_SHAPE`, `ANGLE_RANGE`, `CHECKSUM`에 한해 최초
+전송부터 0.95초 안에서 동일 프레임을 0.2초 간격으로 최대 네 번 재전송할 수 있다.
 
 동작 watchdog은 수신 버퍼를 처리하기 전과 각 완성 명령을 적용하기 직전에 검사한다.
 따라서 제한시간이 지난 뒤 들어온 프레임이나 HELLO로 비중립 timeout 잠금을 우회할 수
@@ -362,7 +370,7 @@ EEPROM에 버전 4로 저장한 trim은 최종 `main/main.ino`도 시작할 때 
 ## 컴파일과 실제 장비 acceptance
 
 ```bash
-arduino-cli compile --fqbn arduino:avr:mega Arduino/main
+bash Arduino/build-main.sh
 arduino-cli compile --fqbn arduino:avr:mega Arduino/ARES
 ```
 
@@ -381,3 +389,46 @@ arduino-cli compile --fqbn arduino:avr:mega Arduino/ARES
    새 frame이 거부되어야 한다. 같은 부팅에서 `HELLO`로 전환할 수 없어야 한다.
 7. 무부하 10분 시험에 brownout, I2C 오류, stall/과열, 기계 간섭이 없어야 바닥 저속
    시험으로 진행한다.
+
+## 2026-09-30 보행 ACK 타임아웃 수정
+
+운영 펌웨어는 부분 명령 수신 중 IMU/I2C·센서 JSON·DHT 작업을 미루고,
+각 센서 작업 사이에도 RX와 ACK/NACK를 처리한다. 부분 명령의 바이트가 30 ms 동안
+이어지지 않으면 해당 행을 다음 줄바꿈까지 폐기해 센서 작업이 영구 정지하지 않게 한다.
+수신과 무관하게 기존 1초 motion watchdog은 매 루프와 명령 적용 전에 계속 검사한다.
+
+센서 작업 도중 시작되는 명령을 위해 AVR UART RX ring을 256바이트(실사용 255바이트)로
+빌드한다. 이는 최대 JSON 행 길이 255와 별개다. `main.ino` 안에서만 매크로를 정의하면
+코어와 객체 크기가 달라지므로 금지한다. `bash Arduino/build-main.sh`는
+`--clean`으로 이전 코어 캐시를 버리고
+`compiler.cpp.extra_flags=-DSERIAL_RX_BUFFER_SIZE=256`를 코어와 스케치 전체에 적용하며
+결과는 `Arduino/build/main/`에 둔다. 스케치의 static_assert는 누락된 플래그를 거부한다.
+`ARES.ino` 독립 시험 스케치의 빌드 설정은 바꾸지 않는다.
+
+```bash
+bash Arduino/build-main.sh
+python3 -m unittest discover -s Arduino -p 'test_*.py'
+```
+
+`test_serial_scheduling.py`는 115200 baud의 유한 UART FIFO와 지연 센서 작업으로
+수정 전 바이트 손실을 재현하고, 수정 후 긴 프레임 수신·응답, 잘린 행 복구,
+millis rollover, 센서 작업 중 시작된 프레임을 검사한다. 가짜 센서 지연은 회귀
+시험 조건이며 실물에서 측정한 지연이 아니다. 실제 USB·전원·펌웨어 지연 원인을
+확정한 것은 아니므로 실물 ACK 시험이 필요하다.
+
+적용은 Python 파일 복사만으로 되지 않고 Arduino에 새 펌웨어를 업로드해야 한다.
+Pi app과 시리얼 모니터를 종료하고 몸체를 받쳐 서보 전원을 끈 상태에서 업로드한다.
+처음에는 로직 전원을 유지해 HELLO·센서 응답을 확인하고, 이후 받침대에서 SAFE
+저속 시험으로 ACK_TIMEOUT/CHECKSUM 재발 여부를 확인한다. HELLO는 기립 출력을
+활성화한다. EEPROM timeout 잠금과 서보 보정값은 이번 수정의 해제 대상이 아니다.
+
+사전 컴파일한 `main.ino.hex` 적용 예시(Mega 2560 전용, Pi에서 실행):
+
+```bash
+arduino-cli upload --fqbn arduino:avr:mega \
+  --port /dev/serial/by-id/usb-Arduino__www.arduino.cc__Arduino_14102-if00 \
+  --input-file "$HOME/ares-main-ack.hex" --verify
+```
+
+위 명령은 코드 컴파일을 하지 않으므로 검증된 최신 HEX를 먼저 복사해야 한다.
+서보 전원을 끄고 app/monitor를 종료한 상태에서만 업로드한다.
